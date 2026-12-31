@@ -2280,7 +2280,8 @@ abstract final class CodePush {
   /// baseline that wasn't built for code push. For a failure-soft way to
   /// learn when a patch is ready, pass `onUpdateReady:` to [init] or
   /// [checkAndInstall] instead — note that those download and install the
-  /// patch before the callback fires, unlike this check-only call.
+  /// patch before the callback fires, unlike this call, which only asks
+  /// the engine.
   @Deprecated(
     'Does not contact the update server, so it reports no update. '
     'Use CodePush.init or CodePushOverlay, or call '
@@ -2486,18 +2487,18 @@ abstract final class CodePush {
 
   /// Meant to remove old patch files and return how many were removed.
   ///
-  /// This call always throws a [MissingPluginException]. It has no
-  /// replacement.
-  @Deprecated('Always throws. There is no replacement.')
+  /// This call never returns a value: on current engines it throws a
+  /// [MissingPluginException]. It has no replacement.
+  @Deprecated('Never returns a value. There is no replacement.')
   static Future<int> cleanupOldPatches() async {
     return await _channel.invokeMethod<int>('CodePush.cleanupOldPatches') ?? 0;
   }
 
   /// Meant to return the number of installed patches.
   ///
-  /// This getter always throws a [MissingPluginException]. It has no
-  /// replacement.
-  @Deprecated('Always throws. There is no replacement.')
+  /// This getter never returns a value: on current engines it throws a
+  /// [MissingPluginException]. It has no replacement.
+  @Deprecated('Never returns a value. There is no replacement.')
   static Future<int> get patchCount async {
     return await _channel.invokeMethod<int>('CodePush.getPatchCount') ?? 0;
   }

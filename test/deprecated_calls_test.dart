@@ -97,10 +97,24 @@ void main() {
       'static Future<int> cleanupOldPatches()': <String>['no replacement'],
     };
 
+    // What each message says the call does. A message that named the
+    // right replacement for the wrong reason would still mislead.
+    const saysItDoes = <String, String>{
+      'static Future<UpdateInfo> checkForUpdate()':
+          'Does not contact the update server, so it reports no update.',
+      'static Timer checkForUpdatePeriodically(':
+          'Its callback is never called: checkForUpdate reports no update.',
+      'static Future<void> downloadAndApply()':
+          'Does not download a patch: it always throws.',
+      'static Future<int> get patchCount': 'Never returns a value.',
+      'static Future<int> cleanupOldPatches()': 'Never returns a value.',
+    };
+
     for (final MapEntry(key: declaration, value: named) in useInstead.entries) {
       test(declaration, () {
         final message = deprecationOf(declaration);
         expect(message, isNotNull, reason: 'not marked @Deprecated');
+        expect(message, startsWith(saysItDoes[declaration]!));
         for (final name in named) {
           expect(message, contains(name));
         }
@@ -116,14 +130,22 @@ void main() {
       final start = readme.indexOf('### Deprecated calls');
       expect(start, isNot(-1));
       final section = readme.substring(start, readme.indexOf('\n## ', start));
-      for (final call in const <String>[
-        'CodePush.checkForUpdate()',
-        'CodePush.checkForUpdatePeriodically()',
-        'CodePush.downloadAndApply()',
-        'CodePush.patchCount',
-        'CodePush.cleanupOldPatches()',
-      ]) {
-        expect(section, contains('| `$call` |'));
+      // Each row: the call, then what it does today.
+      const rows = <String, String>{
+        'CodePush.checkForUpdate()':
+            'Reports no update: it does not contact the update server. '
+                'Throws on an engine without code push.',
+        'CodePush.checkForUpdatePeriodically()':
+            'Never calls its callback: it is built on `checkForUpdate()`.',
+        'CodePush.downloadAndApply()':
+            'Always throws: it does not download a patch.',
+        'CodePush.patchCount':
+            'Never returns a value; on current engines it throws.',
+        'CodePush.cleanupOldPatches()':
+            'Never returns a value; on current engines it throws.',
+      };
+      for (final MapEntry(key: call, value: does) in rows.entries) {
+        expect(section, contains('| `$call` | $does |'));
       }
     });
   });
