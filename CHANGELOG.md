@@ -24,6 +24,9 @@
   `CodePush.isPatched` reads `false` on iOS.
 - `CodePushPatchBuilder` reacts to string patch payloads only; for other
   payloads listen to `CodePush.moduleResult` directly.
+- iOS: the plugin now ships a privacy manifest covering its use of file
+  timestamps and the data the SDK sends. See "iOS privacy manifest" in the
+  README.
 - `checkForUpdate` throws on engines without code push; use `hasCodePushEngine`
   to detect support without catching.
 
