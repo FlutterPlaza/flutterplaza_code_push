@@ -205,11 +205,12 @@ may have given one -- so the repeat is scheduled then too.
 
 ### `CodePush.checkForUpdate()`
 
-> **Deprecated.** This call does not contact the update server, so it reports
-> no update whether or not the server has a patch for your app. On an engine
-> without code push it throws; `CodePush.hasCodePushEngine` tells you which
-> engine the app runs on without throwing. Use `CodePush.init` or
-> `CodePushOverlay`, or call `CodePush.checkAndInstall()` yourself. See
+> **Deprecated.** This call does not contact the update server, and on the
+> engines available today it reports no update whether or not the server has a
+> patch for your app. On an engine without code push it throws;
+> `CodePush.hasCodePushEngine` tells you which engine the app runs on without
+> throwing. Use `CodePush.init` or `CodePushOverlay`, or call
+> `CodePush.checkAndInstall()` yourself. See
 > [Deprecated calls](#deprecated-calls).
 
 Asks the engine whether an update is available, without downloading.
@@ -349,15 +350,16 @@ ValueListenableBuilder<Object?>(
 ### Deprecated calls
 
 These calls are deprecated. They are still there, and behave as they did, so
-that existing code keeps compiling -- but none of them delivers an update.
+that existing code keeps compiling -- but on the engines available today none
+of them delivers an update.
 
-| Call | What it does | Use instead |
-|------|--------------|-------------|
+| Call | What it does on current engines | Use instead |
+|------|---------------------------------|-------------|
 | `CodePush.checkForUpdate()` | Reports no update: it does not contact the update server. Throws on an engine without code push. | `CodePush.init`, `CodePushOverlay`, or `CodePush.checkAndInstall()` |
 | `CodePush.checkForUpdatePeriodically()` | Never calls its callback: it is built on `checkForUpdate()`. | `CodePush.init` (its `interval`) or `CodePushOverlay` |
-| `CodePush.downloadAndApply()` | Always throws: it does not download a patch. | `CodePush.init`, `CodePushOverlay`, or `CodePush.checkAndInstall()` |
-| `CodePush.patchCount` | Never returns a value; on current engines it throws. | No replacement |
-| `CodePush.cleanupOldPatches()` | Never returns a value; on current engines it throws. | No replacement |
+| `CodePush.downloadAndApply()` | Throws: it does not download a patch. | `CodePush.init`, `CodePushOverlay`, or `CodePush.checkAndInstall()` |
+| `CodePush.patchCount` | Never returns a value: it throws. | No replacement |
+| `CodePush.cleanupOldPatches()` | Never returns a value: it throws. | No replacement |
 
 There is no check-only call: `CodePush.checkAndInstall()` asks the update
 server and, when a patch is offered, downloads and installs it.

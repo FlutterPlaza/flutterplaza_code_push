@@ -99,15 +99,22 @@ void main() {
 
     // What each message says the call does. A message that named the
     // right replacement for the wrong reason would still mislead.
+    // Each is a statement about the engines available today, not about
+    // this package's code, and says so: the call passes on whatever the
+    // engine answers.
     const saysItDoes = <String, String>{
       'static Future<UpdateInfo> checkForUpdate()':
-          'Does not contact the update server, so it reports no update.',
+          'Does not contact the update server; on current engines it '
+              'reports no update.',
       'static Timer checkForUpdatePeriodically(':
-          'Its callback is never called: checkForUpdate reports no update.',
+          'On current engines its callback is never called: '
+              'checkForUpdate reports no update.',
       'static Future<void> downloadAndApply()':
-          'Does not download a patch: it always throws.',
-      'static Future<int> get patchCount': 'Never returns a value.',
-      'static Future<int> cleanupOldPatches()': 'Never returns a value.',
+          'On current engines it downloads nothing and throws.',
+      'static Future<int> get patchCount':
+          'On current engines it never returns a value.',
+      'static Future<int> cleanupOldPatches()':
+          'On current engines it never returns a value.',
     };
 
     for (final MapEntry(key: declaration, value: named) in useInstead.entries) {
@@ -121,15 +128,24 @@ void main() {
       });
     }
 
-    test('and they are the only ones marked', () {
-      expect('@Deprecated('.allMatches(source), hasLength(useInstead.length));
+    test(
+        'no other member of the library is marked (raise this count when '
+        'one is deprecated on purpose)', () {
+      expect(
+        '@Deprecated('.allMatches(source),
+        hasLength(useInstead.length),
+        reason: 'lib/src/code_push.dart has a @Deprecated this test does '
+            'not know: add its declaration to useInstead and saysItDoes',
+      );
     });
 
     test('the README lists each of them under "Deprecated calls"', () {
       final readme = File('README.md').readAsStringSync();
       final start = readme.indexOf('### Deprecated calls');
       expect(start, isNot(-1));
-      final section = readme.substring(start, readme.indexOf('\n## ', start));
+      final end = readme.indexOf('\n## ', start);
+      final section = readme.substring(start, end == -1 ? readme.length : end);
+      expect(section, contains('| Call | What it does on current engines |'));
       // Each row: the call, then what it does today.
       const rows = <String, String>{
         'CodePush.checkForUpdate()':
@@ -137,12 +153,9 @@ void main() {
                 'Throws on an engine without code push.',
         'CodePush.checkForUpdatePeriodically()':
             'Never calls its callback: it is built on `checkForUpdate()`.',
-        'CodePush.downloadAndApply()':
-            'Always throws: it does not download a patch.',
-        'CodePush.patchCount':
-            'Never returns a value; on current engines it throws.',
-        'CodePush.cleanupOldPatches()':
-            'Never returns a value; on current engines it throws.',
+        'CodePush.downloadAndApply()': 'Throws: it does not download a patch.',
+        'CodePush.patchCount': 'Never returns a value: it throws.',
+        'CodePush.cleanupOldPatches()': 'Never returns a value: it throws.',
       };
       for (final MapEntry(key: call, value: does) in rows.entries) {
         expect(section, contains('| `$call` | $does |'));

@@ -2265,13 +2265,14 @@ abstract final class CodePush {
 
   // ── Low-level engine API ────────────────────────────────────────
 
-  /// Asks the engine whether an update is available.
+  /// Asks the engine whether an update is available; on current engines
+  /// it reports none.
   ///
-  /// This call does not contact the update server, so it reports no
-  /// update whether or not the server has a patch for this app. To ask
-  /// the server — and to download and install what it offers — use
-  /// [init] or [CodePushOverlay], or call [checkAndInstall] yourself.
-  /// There is no check-only replacement.
+  /// This call does not contact the update server, and the engines
+  /// available today answer "no update" whether or not the server has a
+  /// patch for this app. To ask the server — and to download and install
+  /// what it offers — use [init] or [CodePushOverlay], or call
+  /// [checkAndInstall] yourself. There is no check-only replacement.
   ///
   /// Throws [CodePushException] on any failure — including on engines
   /// without code push, where the underlying channel is missing. To test
@@ -2283,8 +2284,8 @@ abstract final class CodePush {
   /// patch before the callback fires, unlike this call, which only asks
   /// the engine.
   @Deprecated(
-    'Does not contact the update server, so it reports no update. '
-    'Use CodePush.init or CodePushOverlay, or call '
+    'Does not contact the update server; on current engines it reports '
+    'no update. Use CodePush.init or CodePushOverlay, or call '
     'CodePush.checkAndInstall, instead.',
   )
   static Future<UpdateInfo> checkForUpdate() async {
@@ -2464,15 +2465,16 @@ abstract final class CodePush {
         '';
   }
 
-  /// Asks the engine to download and apply the latest patch.
+  /// Asks the engine to download and apply the latest patch; on current
+  /// engines it downloads nothing and throws.
   ///
-  /// This call does not download anything: it always throws
-  /// [CodePushException] (a [MissingPluginException] on engines without
-  /// code push). To download and install the patch the server offers,
-  /// use [init] or [CodePushOverlay], or call [checkAndInstall]
-  /// yourself.
+  /// The engines available today answer that nothing was applied, so
+  /// this call throws [CodePushException] (a [MissingPluginException] on
+  /// engines without code push). To download and install the patch the
+  /// server offers, use [init] or [CodePushOverlay], or call
+  /// [checkAndInstall] yourself.
   @Deprecated(
-    'Does not download a patch: it always throws. '
+    'On current engines it downloads nothing and throws. '
     'Use CodePush.init or CodePushOverlay, or call '
     'CodePush.checkAndInstall, instead.',
   )
@@ -2485,34 +2487,44 @@ abstract final class CodePush {
     }
   }
 
-  /// Meant to remove old patch files and return how many were removed.
+  /// Meant to remove old patch files and return how many were removed;
+  /// on current engines it never returns a value.
   ///
-  /// This call never returns a value: on current engines it throws a
+  /// No engine available today answers this call, so it throws a
   /// [MissingPluginException]. It has no replacement.
-  @Deprecated('Never returns a value. There is no replacement.')
+  @Deprecated(
+    'On current engines it never returns a value. '
+    'There is no replacement.',
+  )
   static Future<int> cleanupOldPatches() async {
     return await _channel.invokeMethod<int>('CodePush.cleanupOldPatches') ?? 0;
   }
 
-  /// Meant to return the number of installed patches.
+  /// Meant to return the number of installed patches; on current
+  /// engines it never returns a value.
   ///
-  /// This getter never returns a value: on current engines it throws a
+  /// No engine available today answers this getter, so it throws a
   /// [MissingPluginException]. It has no replacement.
-  @Deprecated('Never returns a value. There is no replacement.')
+  @Deprecated(
+    'On current engines it never returns a value. '
+    'There is no replacement.',
+  )
   static Future<int> get patchCount async {
     return await _channel.invokeMethod<int>('CodePush.getPatchCount') ?? 0;
   }
 
   /// Calls [checkForUpdate] every [interval], and [onUpdateAvailable]
-  /// when it reports an update. Returns a [Timer] that can be cancelled
-  /// to stop checking.
+  /// when it reports an update; on current engines it never does.
+  /// Returns a [Timer] that can be cancelled to stop checking.
   ///
-  /// [checkForUpdate] does not contact the update server, so
-  /// [onUpdateAvailable] is never called. For periodic checks use [init]
-  /// (its `interval`) or [CodePushOverlay].
+  /// [checkForUpdate] does not contact the update server, and the
+  /// engines available today report no update, so [onUpdateAvailable] is
+  /// not called. For periodic checks use [init] (its `interval`) or
+  /// [CodePushOverlay].
   @Deprecated(
-    'Its callback is never called: checkForUpdate reports no update. '
-    'Use CodePush.init or CodePushOverlay for periodic checks instead.',
+    'On current engines its callback is never called: checkForUpdate '
+    'reports no update. Use CodePush.init or CodePushOverlay for '
+    'periodic checks instead.',
   )
   static Timer checkForUpdatePeriodically({
     required Duration interval,
