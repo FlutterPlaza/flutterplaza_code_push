@@ -20,6 +20,21 @@ class ModelReply {
   final List<int> body;
 }
 
+/// A request the model took that was neither a check nor a download: a
+/// report the client sent.
+class ModelPost {
+  const ModelPost(this.path, this.body);
+
+  final String path;
+
+  /// The JSON object that was sent, or an empty map when the body was
+  /// not one.
+  final Map<String, Object?> body;
+
+  @override
+  String toString() => '$path $body';
+}
+
 /// A stand-in for the update server, small enough to read in one sitting.
 ///
 /// It answers the two requests an update check makes — the check itself and
@@ -92,6 +107,9 @@ class UpdateServerModel {
   /// Patch downloads received.
   int patchRequests = 0;
 
+  /// Everything else received, in order: the reports the client sent.
+  final List<ModelPost> posts = <ModelPost>[];
+
   /// Set to park a response on the wire: the answer is decided when the
   /// request arrives (so a parked check has already used the device's turn)
   /// and sent once the completer completes.
@@ -114,7 +132,11 @@ class UpdateServerModel {
       'updates=${updateRequests.length} outcomes=$outcomes '
       'downloads=$patchRequests installs=$installs';
 
-  Future<ModelReply> handle(String method, Uri uri) async {
+  Future<ModelReply> handle(
+    String method,
+    Uri uri, {
+    List<int> body = const <int>[],
+  }) async {
     if (uri.path.endsWith('/api/v1/updates')) return _check(uri);
     if (uri.path.endsWith('/patch')) {
       patchRequests++;
@@ -122,8 +144,17 @@ class UpdateServerModel {
       if (downloadStatus != HttpStatus.ok) return ModelReply(downloadStatus);
       return ModelReply(HttpStatus.ok, body: patch ?? const <int>[]);
     }
-    // Telemetry and anything else: accepted, nothing to say.
+    // Telemetry and anything else: recorded, accepted, nothing to say.
+    posts.add(ModelPost(uri.path, _jsonObject(body)));
     return const ModelReply(HttpStatus.ok);
+  }
+
+  static Map<String, Object?> _jsonObject(List<int> body) {
+    try {
+      final decoded = jsonDecode(utf8.decode(body));
+      if (decoded is Map<String, Object?>) return decoded;
+    } catch (_) {}
+    return const <String, Object?>{};
   }
 
   Future<ModelReply> _check(Uri uri) async {
@@ -209,7 +240,14 @@ class LoopbackUpdateServer {
       // A test may drop the client mid-answer; a write to a dead connection
       // must not fail the test zone.
       try {
-        final reply = await model.handle(request.method, request.uri);
+        // A report carries a body; a check and a download carry none, and
+        // are handed over as they arrive.
+        final body = request.method == 'POST'
+            ? await request
+                .fold<List<int>>(<int>[], (all, chunk) => all..addAll(chunk))
+            : const <int>[];
+        final reply =
+            await model.handle(request.method, request.uri, body: body);
         request.response.statusCode = reply.statusCode;
         reply.headers.forEach(request.response.headers.set);
         if (reply.body.isNotEmpty) request.response.add(reply.body);
@@ -295,12 +333,14 @@ class _Request implements HttpClientRequest {
   @override
   int contentLength = -1;
 
+  final List<int> _body = <int>[];
+
   @override
-  void add(List<int> data) {}
+  void add(List<int> data) => _body.addAll(data);
 
   @override
   Future<HttpClientResponse> close() async =>
-      _Response(await _model.handle(method, uri));
+      _Response(await _model.handle(method, uri, body: _body));
 
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);

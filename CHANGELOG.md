@@ -31,6 +31,9 @@
 - On iOS a patch applies live without a restart. Use `CodePush.moduleResult` to
   react to a patch in your UI; `CodePush.status` is a transient signal and
   `CodePush.isPatched` reads `false` on iOS.
+- iOS: a patch that arrives while another is running, or after one failed to
+  load in the same app run, is saved and applies at the next launch.
+  `onUpdateReady` is called for it and `CodePushOverlay` shows its banner.
 - `CodePushPatchBuilder` reacts to string patch payloads only; for other
   payloads listen to `CodePush.moduleResult` directly.
 - iOS: the plugin now ships a privacy manifest covering its use of file
