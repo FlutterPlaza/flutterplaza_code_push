@@ -406,7 +406,36 @@ void main() {
       await settle(tester);
 
       expect(summary(), 'updates=1 outcomes=[scripted] downloads=0 installs=0');
-      expect(CodePush.status.value, 'No update (429)');
+      expect(CodePush.status.value, 'Rate limited');
+    });
+
+    testWidgets(
+        'main\'s check is refused with a 429 that names a wait: the '
+        'overlay\'s session does not put the same check to the server at '
+        'once, but when the wait is over', (tester) async {
+      model.scriptedReplies.add(const ModelReply(
+        HttpStatus.tooManyRequests,
+        headers: <String, String>{'retry-after': '120'},
+      ));
+      model.holdUpdates = Completer<void>();
+
+      initInMain();
+      await settle(tester);
+      await tester.pumpWidget(host(overlay()));
+      await settle(tester);
+
+      model.holdUpdates!.complete();
+      await settle(tester);
+      expect(model.outcomes, <String>['scripted']);
+      expect(CodePush.status.value, 'Rate limited — retrying in 120s');
+
+      await tester.pump(const Duration(seconds: 120));
+      await settle(tester);
+      expect(
+        summary(),
+        'updates=2 outcomes=[scripted, offer] downloads=1 installs=1',
+      );
+      expect(find.text(banner), findsOneWidget);
     });
 
     testWidgets(

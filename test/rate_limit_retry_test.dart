@@ -833,6 +833,75 @@ void main() {
       expect(summary(), 'updates=1 outcomes=[offer] downloads=1 installs=1');
       expect(find.text(banner), findsOneWidget);
     });
+
+    // A 429 is the request being refused for coming too often — by the
+    // server's own request limit, or by something in front of it.
+    const refusedFor120s = ModelReply(
+      HttpStatus.tooManyRequests,
+      headers: <String, String>{'retry-after': '120'},
+    );
+
+    testWidgets(
+        'a 429 that names a wait: the session has no answer, so the check '
+        'is repeated when the wait is over', (tester) async {
+      model.scriptedReplies.add(refusedFor120s);
+      await tester.pumpWidget(host(overlay(config: config)));
+      await settle(tester);
+      expect(model.outcomes, <String>['scripted']);
+      expect(CodePush.status.value, 'Rate limited — retrying in 120s');
+
+      await advance(tester, const Duration(seconds: 119));
+      expect(model.updateRequests, hasLength(1));
+      await advance(tester, const Duration(seconds: 1));
+      expect(
+        summary(),
+        'updates=2 outcomes=[scripted, offer] downloads=1 installs=1',
+      );
+      expect(find.text(banner), findsOneWidget);
+    });
+
+    testWidgets(
+        'a 429 that names a wait, when the app already has the answer: '
+        'nothing is scheduled', (tester) async {
+      await mountWithNothingPublished(tester);
+
+      await advance(tester, const Duration(minutes: 1));
+      model.scriptedReplies.add(refusedFor120s);
+      await resume(tester);
+      expect(model.outcomes, <String>['no_patch', 'scripted']);
+      expect(CodePush.status.value, 'Rate limited');
+
+      await advance(tester, const Duration(minutes: 30));
+      expect(model.updateRequests, hasLength(2));
+    });
+
+    testWidgets(
+        'a 429 that names a wait moves a retry that was pending: the most '
+        'recent reply decides when', (tester) async {
+      model.patch = null;
+      await mountInsideAnEarlierWindow(tester);
+
+      // Six minutes of the device's window are left. A minute in, a
+      // check is refused for two minutes.
+      await advance(tester, const Duration(minutes: 1));
+      model.scriptedReplies.add(refusedFor120s);
+      await resume(tester);
+      expect(CodePush.status.value, 'Rate limited — retrying in 120s');
+
+      // The repeat comes when the refusal said, inside the window still:
+      // it is told to wait for what is left of it, and comes again then.
+      await advance(tester, const Duration(seconds: 120));
+      expect(
+        model.outcomes,
+        <String>['rate_limited', 'scripted', 'rate_limited'],
+      );
+      expect(CodePush.status.value, 'Rate limited — retrying in 180s');
+      await advance(tester, const Duration(seconds: 180));
+      expect(
+        model.outcomes,
+        <String>['rate_limited', 'scripted', 'rate_limited', 'no_patch'],
+      );
+    });
   });
 
   group('the retry is about what the session asks', () {
@@ -900,9 +969,9 @@ void main() {
       equals('No update (503)'),
     );
     retrySurvives(
-      'a check the server refused with a 429',
+      'a check refused with a 429 that names no wait',
       const ModelReply(HttpStatus.tooManyRequests),
-      equals('No update (429)'),
+      equals('Rate limited'),
     );
     retrySurvives(
       'a 200 that is not the server\'s',

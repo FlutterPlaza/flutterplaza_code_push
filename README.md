@@ -137,10 +137,13 @@ Checking when the app returns from the background is done by
 ### `CodePush.dispose()`
 
 Stops automatic update checking and cancels the launch timer. A check that is
-already in flight is not interrupted by this call: it runs to completion,
-unless a later `CodePush.init` (or a `CodePushOverlay` being mounted) asks for
-a different configuration, or sets `disableOnPlayStoreInstalls` and updates
-are not -- or not yet -- allowed for this install.
+already in flight is not interrupted by this call: it runs to completion --
+including installing a patch it was already fetching, without calling
+`onUpdateReady` -- unless a later `CodePush.init` (or a `CodePushOverlay` being
+mounted) asks for a different configuration, or sets
+`disableOnPlayStoreInstalls` and updates are not -- or not yet -- allowed for
+this install. No call interrupts a check on its own; `dispose` is not a way to
+keep a patch that is already on its way from installing.
 
 ```dart
 CodePush.dispose();
@@ -181,8 +184,9 @@ update awaits — so a session that starts after the install still gets the
 prompt. One announcement per session; widgets with several listeners
 should observe `CodePush.status` / `CodePush.moduleResult` instead.
 
-If the server reports that this device checked too recently, the call returns
-`false` with a `Rate limited` status. That is not "no update". When the app has
+If the server reports that this device checked too recently, or the request is
+refused with a 429, the call returns `false` with a `Rate limited` status. That
+is not "no update". When the app has
 not had the server's answer for this configuration since it was started --
 typically on the first check after the app was reopened -- a running session
 (`CodePush.init` or the overlay) repeats the check automatically once the wait

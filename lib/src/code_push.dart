@@ -798,8 +798,9 @@ abstract final class CodePush {
   /// `'Check superseded by a newer init'`. After a bare [dispose] it
   /// runs to completion and calls no callback.
   ///
-  /// When the server answers that this device checked too recently, the
-  /// result is `false` with a status starting `'Rate limited'` — which
+  /// When the server answers that this device checked too recently, or
+  /// the request is refused with a 429, the result is `false` with a
+  /// status starting `'Rate limited'` — which
   /// is not "no update". If that leaves a running [init] session with
   /// this configuration without an answer — its first check after the
   /// app was reopened, say — the check is repeated automatically once
@@ -975,6 +976,21 @@ abstract final class CodePush {
         // passed, rather than leave the question open until the next
         // periodic check.
         final wait = _scheduleRateLimitRetry(target, r.retryAfter);
+        status.value = wait == null
+            ? 'Rate limited'
+            : 'Rate limited — retrying in ${wait.inSeconds}s';
+        return false;
+      }
+      if (r.statusCode == HttpStatus.tooManyRequests) {
+        // Not "no update" either: the request was refused for coming
+        // too often, by the server or by something in front of it.
+        // When the refusal says how long to wait, that is when to ask
+        // again, on the same terms as above. When it does not, it says
+        // nothing about a wait that is already being sat out: a retry
+        // that was pending stays as it is.
+        final wait = r.retryAfter == null
+            ? null
+            : _scheduleRateLimitRetry(target, r.retryAfter);
         status.value = wait == null
             ? 'Rate limited'
             : 'Rate limited — retrying in ${wait.inSeconds}s';
@@ -3572,8 +3588,9 @@ class _HttpResult {
   /// still open.
   final bool rateLimited;
 
-  /// How long the server asked the client to wait before asking again,
-  /// when it said so in a form the client accepts.
+  /// How long the client was asked to wait before asking again — by a
+  /// rate-limited answer or by a 429 — when that was said in a form the
+  /// client accepts.
   final Duration? retryAfter;
 
   const _HttpResult(
@@ -3617,7 +3634,8 @@ enum _Reply {
   /// The server heard the check and turned it down: "wait", or a
   /// refusal (429). The same check a moment later would be turned down
   /// the same way, so it is not worth making again at once — but the
-  /// question it asked is as open as before.
+  /// question it asked is as open as before, and it is asked again
+  /// after the wait the reply names, if it names one.
   declined,
 
   /// No answer from the server: an error status, a body too large or
@@ -3674,15 +3692,17 @@ Future<_HttpResult> _httpGet(String url, {void Function()? onConnected}) async {
       }
     }
     // A 204 that carries the rate-limit marker is the server declining
-    // to answer, with the wait it asks for alongside.
+    // to answer, with the wait it asks for alongside. A 429 is a
+    // refusal that may name a wait the same way.
     final rateLimited = response.statusCode == HttpStatus.noContent &&
         _firstHeaderValue(response, 'x-codepush-status') == 'rate_limited';
+    final refused = response.statusCode == HttpStatus.tooManyRequests;
     return _HttpResult(
       response.statusCode,
       utf8.decode(bytes),
       bytes,
       rateLimited: rateLimited,
-      retryAfter: rateLimited
+      retryAfter: rateLimited || refused
           ? _parseRetryAfter(
               _firstHeaderValue(response, HttpHeaders.retryAfterHeader),
               max: CodePush._maxRateLimitRetryDelay,
