@@ -152,21 +152,34 @@ CodePush.init(
 
 On such a build the SDK makes no update check -- not at launch, not
 periodically, not when the app returns from the background, and not when you
-call `CodePush.checkAndInstall` yourself. Nothing is downloaded and nothing is
-installed, a patch that was installed earlier is removed (the app runs without
+call `CodePush.checkAndInstall` yourself. It downloads and installs nothing on
+its own, a patch that was installed earlier is removed (the app runs without
 it from its next launch), and `CodePush.status` starts with
-`OTA off (store-installed build)`. Builds installed any other way -- another
-store, MDM, a direct APK -- and builds for other platforms are not affected.
+`OTA off (store-installed build)`. Builds installed any other way -- from
+another store, or from an APK installed directly or pushed by a
+device-management tool -- and builds for other platforms are not affected. An
+app delivered through managed Google Play is installed by the Play Store, and
+is affected.
 
-- The setting is the one given to the most recent `CodePush.init` or
-  `CodePushOverlay`, and it still holds after `CodePush.dispose()`. An app that
-  calls `CodePush.init` in `main()` and also mounts `CodePushOverlay` sets it
-  in both: the overlay takes over with its own configuration.
+- Once `CodePush.init` or a `CodePushOverlay` has been given
+  `disableOnPlayStoreInstalls: true`, the setting holds until the app is
+  restarted. A later `CodePush.init` or `CodePushOverlay` without it does not
+  turn updates back on, and neither does `CodePush.dispose()`.
+- `CodePushOverlay` hands the setting over when it is mounted. A new `config`
+  given to an overlay that is already mounted does not set it until the
+  overlay is mounted again.
 - An app that calls only `CodePush.checkAndInstall`, with neither of the two,
   has not set it.
+- `CodePush.installPatch` is not covered by the setting: it installs the patch
+  you give it. On a Play Store install that patch is removed again, like any
+  other, the next time `CodePush.init` runs or a `CodePushOverlay` is mounted
+  while the setting holds.
 - The SDK asks the device where the app was installed from. Until it has the
   answer no check goes out. If the device cannot say, the build is treated as
-  not installed from the Play Store, and updates stay on.
+  not installed from the Play Store, and updates stay on. The device is given
+  two seconds each time it is asked; an answer that arrives later still
+  counts: no check goes out from then on, and a patch installed in the
+  meantime is removed at the next check that comes due.
 - When a patch is removed -- by this setting, or by crash protection on an
   earlier launch -- the removal may still be reported to the update server:
   once, the next time the SDK is started.
@@ -275,6 +288,10 @@ await CodePush.installPatch(patchBytes);
 
 The engine verifies patch integrity (SHA-256 hash, optional RSA signature)
 before installing. The patch takes effect on the next cold restart.
+
+`disableOnPlayStoreInstalls` does not cover this call: it installs the patch
+you give it on a build installed from the Play Store too (see
+[Leaving Play Store installs to the store](#leaving-play-store-installs-to-the-store)).
 
 ### `CodePush.rollback()`
 
@@ -481,7 +498,7 @@ Configuration object for `CodePushOverlay`.
 | `releaseVersion` | `String` | required | The current release version (e.g. `1.0.0+1`) |
 | `checkInterval` | `Duration` | 4 hours | How often to check for updates |
 | `channel` | `String` | `production` | The update channel |
-| `disableOnPlayStoreInstalls` | `bool` | `false` | When true, over-the-air updates are disabled on devices where the app was installed from the Play Store; other install channels keep code push. Covers every update check, including your own `CodePush.checkAndInstall` calls. |
+| `disableOnPlayStoreInstalls` | `bool` | `false` | When true, over-the-air updates are disabled on devices where the app was installed from the Play Store; other install channels keep code push. Covers every update check, including your own `CodePush.checkAndInstall` calls, and once set holds until the app is restarted. |
 
 ### `CodePushPatchBuilder`
 
