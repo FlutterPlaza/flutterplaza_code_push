@@ -173,13 +173,16 @@ is affected.
 - `CodePush.installPatch` is not covered by the setting: it installs the patch
   you give it. On a Play Store install that patch is removed again, like any
   other, the next time `CodePush.init` runs or a `CodePushOverlay` is mounted
-  while the setting holds.
-- The SDK asks the device where the app was installed from. Until it has the
-  answer no check goes out. If the device cannot say, the build is treated as
-  not installed from the Play Store, and updates stay on. The device is given
-  two seconds each time it is asked; an answer that arrives later still
-  counts: no check goes out from then on, and a patch installed in the
-  meantime is removed at the next check that comes due.
+  while the setting holds. It can be removed sooner: an update check that is
+  the first in this run of the app to learn that the build came from the Play
+  Store removes the patch it finds.
+- The SDK asks the device where the app was installed from, and no check goes
+  out while it waits for the answer. The device is given two seconds each time
+  it is asked. If it has not answered by then, or cannot say, the build is
+  treated that time as not installed from the Play Store, and updates stay on.
+  An answer that arrives later still counts: no check goes out from then on,
+  and a patch installed in the meantime is removed at the next check that
+  comes due.
 - When a patch is removed -- by this setting, or by crash protection on an
   earlier launch -- the removal may still be reported to the update server:
   once, the next time the SDK is started.
