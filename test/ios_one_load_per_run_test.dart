@@ -255,6 +255,142 @@ void main() {
     expect(launchesCounted(), '0');
   }
 
+  group('on a device where every patch loads', () {
+    test(
+        'the installed patch is loaded at launch; a newer one the server '
+        'offers in the same run is saved and announced, and is the one '
+        'loaded at the next launch', () async {
+      installedByAnEarlierRun('a');
+      runtime.answer = 'from the patch';
+      publish('b');
+
+      startSession();
+      await sessionCheckEndsWith(restartToApply);
+
+      expect(statuses, <String>[
+        'Loading module...',
+        CodePush.statusPatchActive,
+        'Checking server...',
+        'Downloading patch...',
+        'Installing (21B)...',
+        restartToApply,
+      ]);
+      expect(runtime.handed, <String>['a']);
+      expect(CodePush.moduleResult.value, 'from the patch');
+      expect(onDisk(), 'b');
+      expect(record('patch_info.json')?['patch_id'], 'patch-b');
+      expect(CodePush.isRestartPending, isTrue);
+      expect(toldSession, 1);
+      expect(launchesCounted(), '0');
+      expect(record('rolled_back_patch'), isNull);
+      expect(model.posts, isEmpty);
+      expect(engine.rollbacks, 0);
+
+      restartTheApp();
+      startSession();
+      await sessionCheckEndsWith(alreadyInstalled);
+
+      expect(statuses, <String>[
+        'Loading module...',
+        CodePush.statusPatchActive,
+        'Checking server...',
+        alreadyInstalled,
+      ]);
+      expect(runtime.handed, <String>['a', 'b']);
+      expect(CodePush.moduleResult.value, 'from the patch');
+      expect(onDisk(), 'b');
+      expect(CodePush.isRestartPending, isFalse);
+      expect(toldSession, 0);
+      expect(model.patchRequests, 1);
+      expect(launchesCounted(), '1');
+      expect(record('rolled_back_patch'), isNull);
+      expect(model.posts, isEmpty);
+    });
+
+    test(
+        'a second session in the same launch — `CodePushOverlay` mounting '
+        'after `CodePush.init` in `main()`, say — does not load the patch '
+        'again, and the launch is counted once', () async {
+      installedByAnEarlierRun('a');
+      runtime.answer = 'from the patch';
+      publish('a');
+
+      startSession();
+      await sessionCheckEndsWith(alreadyInstalled);
+      statuses.clear();
+      startSession();
+      await sessionCheckEndsWith(alreadyInstalled);
+
+      expect(statuses, <String>['Checking server...', alreadyInstalled]);
+      expect(runtime.handed, <String>['a']);
+      expect(CodePush.moduleResult.value, 'from the patch');
+      expect(launchesCounted(), '1');
+      expect(onDisk(), 'a');
+      expect(model.patchRequests, 0);
+      expect(model.posts, isEmpty);
+      expect(CodePush.isRestartPending, isFalse);
+      expect(toldSession, 0);
+    });
+
+    testWidgets(
+        'a session that starts while the patch is still loading waits for '
+        'that load: the runtime is not asked a second time, and the launch '
+        'is not called a good one before the load has ended', (tester) async {
+      installedByAnEarlierRun('a');
+      runtime.answer = 'from the patch';
+      publish('a');
+      final hold = runtime.holdNext = Completer<void>();
+
+      // The update cycle reads and writes real files, which the test
+      // clock does not drive: let each finish, then let the cycle take
+      // its next step — until [reached], or for a moment.
+      Future<void> letTheCycleRun({bool Function()? reached}) async {
+        for (var i = 0; i < (reached == null ? 20 : 400); i++) {
+          if (reached != null && reached()) return;
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 5)),
+          );
+          await tester.pump();
+        }
+      }
+
+      startSession();
+      await letTheCycleRun(reached: () => runtime.handed.isNotEmpty);
+      expect(runtime.handed, <String>['a']);
+      expect(launchesCounted(), '1');
+
+      // A launch counts as a good one ten seconds after a session has
+      // got past the load.
+      startSession();
+      await letTheCycleRun();
+      await tester.pump(const Duration(seconds: 11));
+      await letTheCycleRun();
+
+      expect(runtime.handed, <String>['a']);
+      expect(engine.launchSuccessReports, 0,
+          reason: 'the patch has not finished loading');
+      expect(launchesCounted(), '1');
+      expect(model.updateRequests, isEmpty,
+          reason: 'the session checks once the load has ended');
+
+      hold.complete();
+      await letTheCycleRun(
+        reached: () => statuses.isNotEmpty && statuses.last == alreadyInstalled,
+      );
+      expect(runtime.handed, <String>['a']);
+      expect(CodePush.moduleResult.value, 'from the patch');
+      expect(engine.launchSuccessReports, 0);
+
+      await tester.pump(const Duration(seconds: 11));
+      await letTheCycleRun();
+      expect(engine.launchSuccessReports, 1);
+      expect(launchesCounted(), '0');
+
+      // Ends the session, and its timers with it.
+      CodePush.dispose();
+    });
+  });
+
   group('a patch that fails to load', () {
     test('is removed, marked as rolled back and reported once', () async {
       await patchAFailsToLoad();
@@ -307,6 +443,25 @@ void main() {
       expect(await check(), isTrue);
 
       expectSavedForTheNextLaunch('b');
+    });
+
+    test(
+        'a patch the device holds no record of is marked by its content, '
+        'and is not taken again', () async {
+      // As a version of the app that kept no record left it: the file.
+      stored('patch.bytecode').writeAsBytesSync(_patch('a'));
+      runtime.turnsDown.add('a');
+      publish('a');
+
+      startSession();
+      await sessionCheckEndsWith('Skipping rolled-back patch patch-a');
+
+      expect(runtime.handed, <String>['a']);
+      expect(onDisk(), isNull);
+      expect(record('rolled_back_patch')?['patch_hash'], _hashOf('a'));
+      expect(model.patchRequests, 0);
+      expect(failuresReported(), <Object?>[null]);
+      expect(CodePush.isRestartPending, isFalse);
     });
   });
 
@@ -406,24 +561,6 @@ void main() {
       expect(toldSession, 1);
     });
 
-    test(
-        'a patch that fails the format check is turned away, and a saved '
-        'patch stays', () async {
-      await patchAFailsToLoad();
-      publish('x', bytes: _malformed('x'));
-      expect(await check(), isFalse);
-      expect(CodePush.status.value, startsWith('Patch format is unexpected'));
-      expect(onDisk(), isNull);
-
-      publish('b');
-      expect(await check(), isTrue);
-      publish('x', bytes: _malformed('x'));
-      expect(await check(), isFalse);
-
-      expect(CodePush.status.value, startsWith('Patch format is unexpected'));
-      expectSavedForTheNextLaunch('b');
-    });
-
     test('rollback() takes the saved patch off the device, and it stays off',
         () async {
       await patchAFailsToLoad();
@@ -500,6 +637,53 @@ void main() {
 
       expect(CodePush.status.value, 'No update (204)');
       expectSavedForTheNextLaunch('b');
+    });
+
+    test(
+        'a container that is no patch is turned away once: it is marked '
+        'and reported, and not fetched again', () async {
+      await patchAFailsToLoad();
+      publish('x', bytes: _malformed('x'));
+
+      expect(await check(), isFalse);
+
+      expect(CodePush.status.value,
+          startsWith('Patch format is unexpected — not installed'));
+      expect(markedAsRolledBack(), 'patch-x');
+      expect(failuresReported(), <Object?>['patch-a', 'patch-x']);
+      expect(model.patchRequests, 2);
+      expect(onDisk(), isNull);
+
+      expect(await check(), isFalse);
+      expect(await check(), isFalse);
+
+      expect(CodePush.status.value, 'Skipping rolled-back patch patch-x');
+      expect(model.patchRequests, 2);
+      expect(failuresReported(), <Object?>['patch-a', 'patch-x']);
+      expect(runtime.handed, <String>['a']);
+      expect(engine.rollbacks, 1,
+          reason: 'the engine was asked to roll back the patch that '
+              'failed to load, and nothing since');
+    });
+
+    test(
+        'a container that is no patch leaves a patch saved for the next '
+        'launch where it is', () async {
+      await patchAFailsToLoad();
+      publish('b');
+      expect(await check(), isTrue);
+      publish('x', bytes: _malformed('x'));
+
+      expect(await check(), isFalse);
+
+      expect(markedAsRolledBack(), 'patch-x');
+      expect(failuresReported(), <Object?>['patch-a', 'patch-x']);
+      expect(runtime.handed, <String>['a']);
+      expect(onDisk(), 'b');
+      expect(record('patch_info.json')?['patch_id'], 'patch-b');
+      expect(record('installed_patch_identity.json')?['patch_id'], 'patch-b');
+      expect(CodePush.isRestartPending, isTrue);
+      expect(launchesCounted(), '0');
     });
   });
 
@@ -634,15 +818,17 @@ void main() {
       expect(await check(), isTrue);
 
       // The first session of this run starts only now, and counts the
-      // launch against the patch it finds on disk.
+      // launch against the patch it finds on disk. It then waits for the
+      // load that is still out.
       startSession();
-      await sessionCheckEndsWith(alreadyInstalled);
-      expect(launchesCounted(), '1');
+      await until(() => launchesCounted() == '1', 'the launch being counted');
 
       runtime.turnsDown.add('a');
       hold.complete();
       expect(await loading, isFalse);
 
+      expectSavedForTheNextLaunch('b');
+      await sessionCheckEndsWith(alreadyInstalled);
       expectSavedForTheNextLaunch('b');
     });
 
@@ -703,17 +889,83 @@ void main() {
       await until(() => runtime.handed.isNotEmpty, 'the runtime being asked');
 
       probe.complete();
-      await until(
-        () => statuses.contains(alreadyInstalled),
-        'the session check that follows its look at the disk',
-      );
+      // Long enough for the session to take its look at the disk. It
+      // finds the run's load in use and waits for it: it asks the runtime
+      // for nothing, and its own check has not started.
+      await Future<void>.delayed(const Duration(milliseconds: 100));
       expect(runtime.handed, <String>['b']);
+      expect(statuses, isNot(contains(alreadyInstalled)));
 
       hold.complete();
       expect(await loading, isTrue);
+      await until(
+        () => statuses.contains(alreadyInstalled),
+        'the session check that follows the load',
+      );
       expect(runtime.handed, <String>['b']);
       expect(onDisk(), 'b');
       expect(model.posts, isEmpty);
+    });
+
+    test(
+        'a patch that was taken off the device while it was loading is '
+        'marked all the same when the load fails, and is not taken again',
+        () async {
+      // The server switches updates off while the installed patch is
+      // loading at launch: the patch goes, and its record with it.
+      installedByAnEarlierRun('a');
+      publish('a');
+      hold = runtime.holdNext = Completer<void>();
+      startSession();
+      await until(() => runtime.handed.isNotEmpty, 'the runtime being asked');
+      model.scriptedReplies.add(ModelReply(
+        HttpStatus.ok,
+        headers: const <String, String>{'content-type': 'application/json'},
+        body: utf8.encode(jsonEncode(<String, Object?>{
+          'patch_available': false,
+          'ota_disabled': true,
+        })),
+      ));
+      expect(await check(), isFalse);
+      expect(onDisk(), isNull);
+      expect(record('patch_info.json'), isNull);
+      expect(record('rolled_back_patch'), isNull);
+
+      // The server offers the patch again; the load fails.
+      runtime.turnsDown.add('a');
+      hold.complete();
+      await sessionCheckEndsWith('Skipping rolled-back patch patch-a');
+
+      expect(markedAsRolledBack(), 'patch-a');
+      expect(record('rolled_back_patch')?['patch_hash'], _hashOf('a'));
+      expect(model.patchRequests, 0);
+      expect(failuresReported(), <Object?>['patch-a']);
+      expect(onDisk(), isNull);
+      expect(CodePush.isRestartPending, isFalse);
+    });
+
+    test('the mark stays with a patch the app rolled back in the meantime',
+        () async {
+      await patchAIsLoading();
+      publish('b');
+      expect(await check(), isTrue);
+      await CodePush.rollback();
+      expect(onDisk(), isNull);
+      expect(markedAsRolledBack(), 'patch-b');
+
+      runtime.turnsDown.add('a');
+      hold.complete();
+      expect(await loading, isFalse);
+
+      // The device keeps one mark. The server offers `b`, and the app
+      // asked for `b` to go.
+      expect(markedAsRolledBack(), 'patch-b');
+      expect(failuresReported(), <Object?>['patch-a']);
+
+      expect(await check(), isFalse);
+      expect(CodePush.status.value, 'Skipping rolled-back patch patch-b');
+      expect(onDisk(), isNull);
+      expect(runtime.handed, <String>['a']);
     });
   });
 
@@ -930,6 +1182,25 @@ void main() {
       expect(onDisk(), 'b');
       expect(CodePush.status.value, restartToApply);
       expect(CodePush.isRestartPending, isTrue);
+    });
+
+    test(
+        'a container that is no patch, offered while a patch is running, '
+        'is turned away, and nothing is marked or reported', () async {
+      publish('a');
+      expect(await check(), isTrue);
+      publish('x', bytes: _malformed('x'));
+
+      expect(await check(), isFalse);
+
+      expect(
+        CodePush.status.value,
+        startsWith('Patch format is unexpected — keeping the current patch'),
+      );
+      expect(onDisk(), 'a');
+      expect(record('rolled_back_patch'), isNull);
+      expect(model.posts, isEmpty);
+      expect(runtime.handed, <String>['a']);
     });
 
     test(

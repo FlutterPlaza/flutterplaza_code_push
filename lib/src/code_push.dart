@@ -380,6 +380,13 @@ abstract final class CodePush {
   /// set the one without the other.
   static bool get _loadSpent => _moduleLoaded || _loadAttemptedThisRun;
 
+  /// Completes when the load this run asked the runtime for has been
+  /// dealt with: the module is active, or the patch that failed has been
+  /// taken care of. Null until the runtime is asked. A session that
+  /// starts while the load is still out waits for this before it goes on
+  /// (see [_iosReloadInstalledPatch]).
+  static Completer<void>? _loadEnded;
+
   /// Test-only: stands in for the runtime's load call in host unit tests,
   /// where there is no runtime to load a patch. It is handed the payload
   /// the runtime would have been handed, and what it returns or throws is
@@ -1492,6 +1499,28 @@ abstract final class CodePush {
               // guard, and persisting a malformed container would
               // destroy the WORKING patch's bytes and strand the device
               // on baseline at the next cold start.
+              if (!_moduleLoaded) {
+                // No patch is running: this run's load failed, or has
+                // not ended. The container is turned away as it is when
+                // it is the first of a run — marked, so that it is not
+                // fetched again at every check, and reported once —
+                // except that nothing on disk is touched: what is there
+                // is a patch saved for the next launch, or the one that
+                // is loading.
+                if (patchDir != null) {
+                  _markRolledBack(patchDir, patchId, offerHash);
+                }
+                await _reportIosLoadFailure(
+                  serverUrl: serverUrl,
+                  appId: appId,
+                  patchId: patchId,
+                  errorMessage: 'Patch format mismatch — rejected before load',
+                );
+                status.value = 'Patch format is unexpected — not installed. '
+                    'Upgrade flutter_compile to the latest version and '
+                    'rebuild the patch.';
+                return false;
+              }
               status.value =
                   'Patch format is unexpected — keeping the current patch. '
                   'Upgrade flutter_compile to the latest version and '
@@ -2107,6 +2136,7 @@ abstract final class CodePush {
   static void debugForgetLoadedModule() {
     debugModuleLoadedForTesting = false;
     _loadAttemptedThisRun = false;
+    _loadEnded = null;
   }
 
   @visibleForTesting
@@ -2857,6 +2887,9 @@ abstract final class CodePush {
     required String appId,
     required String origin,
   }) async {
+    // Set when the runtime is asked; completed when this is done with the
+    // answer, whatever it is.
+    Completer<void>? loadEnded;
     try {
       final payload = debugExtractIosPayload(container);
       if (patchDir != null) {
@@ -2924,6 +2957,7 @@ abstract final class CodePush {
       // Whatever comes of it, this run of the app has now had its one
       // load.
       _loadAttemptedThisRun = true;
+      loadEnded = _loadEnded = Completer<void>();
       final loadOverride = debugLoadModuleOverride;
       final Object? rawResult;
       if (loadOverride != null) {
@@ -2999,6 +3033,8 @@ abstract final class CodePush {
       // overwrite it later — best-effort ordering, not a guarantee.
       status.value = 'Module error: $e — rolling back patch';
       return false;
+    } finally {
+      loadEnded?.complete();
     }
   }
 
@@ -3015,10 +3051,17 @@ abstract final class CodePush {
     required String serverUrl,
     required String appId,
   }) async {
+    if (!_isIOS) return;
     // A run of the app gets one load, and a session that starts later in
     // the run may find it used: the patch on disk is then one saved
-    // since, and it waits for the next launch.
-    if (!_isIOS || _loadSpent) return;
+    // since, and it waits for the next launch. If that load has not
+    // ended yet, the session waits for it here: its launch timer starts
+    // when this returns, and a launch is not a good one while a patch is
+    // still loading.
+    if (_loadSpent) {
+      await _loadEnded?.future;
+      return;
+    }
     try {
       final patchDir = await _getPatchDir();
       if (patchDir == null) return;
@@ -3047,8 +3090,12 @@ abstract final class CodePush {
       // — a false dropCorrupt verdict that would DELETE the good patch
       // (and a second load on the load path would throw and quarantine
       // the wrong patch). The same goes when that load failed, or has
-      // not ended yet: the run's one load is used either way.
-      if (_loadSpent) return;
+      // not ended yet: the run's one load is used either way, and one
+      // that has not ended is waited for, as above.
+      if (_loadSpent) {
+        await _loadEnded?.future;
+        return;
+      }
 
       final gate = debugDecideReloadGate(
         storedAbi: info?['engine_abi']?.toString(),
@@ -3214,14 +3261,26 @@ abstract final class CodePush {
     return namesAPatch && !_identityMatches(info, patchId, patchHash);
   }
 
-  /// iOS-only: immediately deletes the patch and reports failure to the server
-  /// when [ui.codePushLoadModule] fails. This avoids waiting for the 3-boot
-  /// auto-rollback threshold — the bad patch is removed on first attempt.
+  /// iOS-only: deals with a patch at once when [ui.codePushLoadModule]
+  /// fails, rather than waiting for the 3-boot auto-rollback threshold.
   ///
-  /// [patchId] and [failedHash] name the patch whose load failed, and
-  /// that is the patch this removes and marks — not whatever is on disk
-  /// by now: while a patch is loading, a newer one can be saved for the
-  /// next launch, and that one has done nothing wrong.
+  /// [patchId] and [failedHash] name the patch whose load failed: what
+  /// was handed to the runtime, not whatever is on disk by now.
+  ///
+  /// * If the disk holds a different patch by now — one saved for the
+  ///   next launch while this one was loading, which has done nothing
+  ///   wrong — that patch keeps its file and its record, and the engine
+  ///   is not asked for anything. Otherwise the patch file and its
+  ///   record are deleted, if they are still there, and the engine is
+  ///   asked to roll back.
+  /// * The patch that failed is marked as rolled back, so that it is not
+  ///   fetched again — with one exception. When the device holds no
+  ///   record of a patch (it was taken off while it was loading, or was
+  ///   installed without one) and the mark names a different patch, that
+  ///   mark stays: the device keeps one mark, and it belongs to the
+  ///   patch that was rolled back last.
+  /// * The count of failed launches is reset, no module counts as loaded
+  ///   any more, and the failure is reported to the server.
   static Future<void> _iosImmediateRollback({
     required String serverUrl,
     required String appId,
@@ -3240,34 +3299,22 @@ abstract final class CodePush {
         // disk taken before it was there.
         final info = _readInstalledPatchInfo(patchDir);
         anotherPatchSaved = _namesAnotherPatch(info, patchId, failedHash);
-        if (anotherPatchSaved) {
-          // Mark the patch that failed, by what was handed to the
-          // runtime. The saved one keeps its file and its metadata.
-          try {
-            File('$patchDir/rolled_back_patch').writeAsStringSync(
-              jsonEncode(<String, Object?>{
-                'patch_id': patchId,
-                'patch_hash': failedHash,
-                'rolled_back_at': DateTime.now().toIso8601String(),
-              }),
-            );
-          } catch (_) {}
-        } else {
-          // Record the rolled-back ID + hash from the patch metadata
-          // before deleting it.  This marker persists across cold
-          // starts to prevent re-downloading the same bad patch.
-          if (info != null) {
-            try {
-              File('$patchDir/rolled_back_patch').writeAsStringSync(
-                jsonEncode(<String, Object?>{
-                  'patch_id': info['patch_id'],
-                  'patch_hash': info['patch_hash'],
-                  'rolled_back_at': DateTime.now().toIso8601String(),
-                }),
-              );
-            } catch (_) {}
-          }
-
+        // Mark the patch that failed, by what was handed to the runtime:
+        // the mark persists across cold starts and keeps the same bad
+        // patch from being fetched again. With no record on disk, a mark
+        // that names another patch is left alone — that patch was rolled
+        // back while this one was loading, and the device keeps one
+        // mark.
+        if (info != null ||
+            !_namesAnotherPatch(
+              _readRolledBackMark(patchDir),
+              patchId,
+              failedHash,
+            )) {
+          _markRolledBack(patchDir, patchId, failedHash);
+        }
+        // A patch saved in the meantime keeps its file and its metadata.
+        if (!anotherPatchSaved) {
           // Delete both the new (patch.bytecode) and legacy (patch.vmcode)
           // filenames to be safe across SDK upgrades.
           for (final name in const ['patch.bytecode', 'patch.vmcode']) {
@@ -3304,6 +3351,53 @@ abstract final class CodePush {
     moduleResult.value = null;
 
     // 4. Report the failure to the server (fire-and-forget).
+    await _reportIosLoadFailure(
+      serverUrl: serverUrl,
+      appId: appId,
+      patchId: patchId,
+      errorMessage: errorMessage,
+    );
+  }
+
+  /// Marks [patchId]/[patchHash] as rolled back on this device, in place
+  /// of whatever was marked before: the device keeps one mark.
+  static void _markRolledBack(
+    String patchDir,
+    String? patchId,
+    String patchHash,
+  ) {
+    try {
+      File('$patchDir/rolled_back_patch').writeAsStringSync(
+        jsonEncode(<String, Object?>{
+          'patch_id': patchId,
+          'patch_hash': patchHash,
+          'rolled_back_at': DateTime.now().toIso8601String(),
+        }),
+      );
+    } catch (_) {}
+  }
+
+  /// What the mark of a rolled-back patch says, or null when there is
+  /// none or it cannot be read.
+  static Map<String, dynamic>? _readRolledBackMark(String patchDir) {
+    try {
+      final f = File('$patchDir/rolled_back_patch');
+      if (!f.existsSync()) return null;
+      final decoded = jsonDecode(f.readAsStringSync());
+      if (decoded is Map<String, dynamic>) return decoded;
+    } catch (_) {}
+    return null;
+  }
+
+  /// iOS-only: tells the server that this device could not load
+  /// [patchId]. Best effort: a report that cannot be delivered is
+  /// dropped.
+  static Future<void> _reportIosLoadFailure({
+    required String serverUrl,
+    required String appId,
+    required String? patchId,
+    required String errorMessage,
+  }) async {
     try {
       await _httpPostJson('$serverUrl/api/v1/telemetry/device-report', {
         'app_id': appId,

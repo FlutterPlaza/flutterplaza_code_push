@@ -31,6 +31,10 @@
 - On iOS a patch applies live without a restart. Use `CodePush.moduleResult` to
   react to a patch in your UI; `CodePush.status` is a transient signal and
   `CodePush.isPatched` reads `false` on iOS.
+- **Behavior change:** on iOS, an installed patch is applied at launch by
+  `CodePush.init` or `CodePushOverlay`. An app that only calls
+  `CodePush.checkAndInstall` must add one of the two: without them a patch runs
+  at most in the app run that downloaded it.
 - iOS: a patch that arrives while another is running, or after one failed to
   load in the same app run, is saved and applies at the next launch.
   `onUpdateReady` is called for it and `CodePushOverlay` shows its banner.
