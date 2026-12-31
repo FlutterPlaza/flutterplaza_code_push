@@ -391,8 +391,25 @@ abstract final class CodePush {
   /// where there is no runtime to load a patch. It is handed the payload
   /// the runtime would have been handed, and what it returns or throws is
   /// taken as the runtime's answer.
+  ///
+  /// Setting it has an effect only where assertions run (debug builds and
+  /// tests). In a release build the assignment is ignored and the
+  /// runtime's own load call is always used.
   @visibleForTesting
-  static Future<Object?> Function(Uint8List payload)? debugLoadModuleOverride;
+  static Future<Object?> Function(Uint8List payload)?
+      get debugLoadModuleOverride => _debugLoadModuleOverride;
+
+  @visibleForTesting
+  static set debugLoadModuleOverride(
+    Future<Object?> Function(Uint8List payload)? value,
+  ) {
+    assert(() {
+      _debugLoadModuleOverride = value;
+      return true;
+    }());
+  }
+
+  static Future<Object?> Function(Uint8List payload)? _debugLoadModuleOverride;
 
   /// Identity of the module that is loaded in THIS VM right now (iOS).
   /// Distinct from `patch_info.json`, which describes the patch
@@ -1590,6 +1607,30 @@ abstract final class CodePush {
               return true;
           }
         }
+        if (debugExtractIosPayload(patchBytes) == null) {
+          // A container that fails the format check is turned away
+          // before anything is written. The patch file may hold a
+          // healthy installed patch that this run has not loaded yet —
+          // a check made by hand can get here before the startup load,
+          // and a patch kept for a later compatible engine stays on
+          // disk unloaded — and writing over it would leave the device
+          // on the baseline at the next cold start. Marked, so that it
+          // is not fetched again at every check, and reported once.
+          // The run's one load is not used up.
+          if (patchDir != null) {
+            _markRolledBack(patchDir, patchId, offerHash);
+          }
+          await _reportIosLoadFailure(
+            serverUrl: serverUrl,
+            appId: appId,
+            patchId: patchId,
+            errorMessage: 'Patch format mismatch — rejected before load',
+          );
+          status.value = 'Patch format is unexpected — not installed. '
+              'Upgrade flutter_compile to the latest version and '
+              'rebuild the patch.';
+          return false;
+        }
         await _installPatchFromDart(patchBytes);
 
         // Persist patch metadata so rollback can record which patch
@@ -1614,10 +1655,9 @@ abstract final class CodePush {
         // the patch it found on disk. This patch is then saved for the
         // next launch like any other that arrives after the load. Asked
         // here, with nothing awaited between the question and the load
-        // below, so that a run never asks the runtime twice. (A
-        // container that fails the format check goes on to the load
-        // path, which turns it away before the runtime is asked.)
-        if (_loadSpent && debugExtractIosPayload(patchBytes) != null) {
+        // below, so that a run never asks the runtime twice. (The
+        // container passed the format check before it was written.)
+        if (_loadSpent) {
           if (patchDir != null) _iosResetBootCounter(patchDir);
           _installPendingRestart = true;
           _installSeq++;
@@ -3063,11 +3103,11 @@ abstract final class CodePush {
     // ended yet, the session waits for it here: its launch timer starts
     // when this returns, and a launch is not a good one while a patch is
     // still loading.
-    if (_loadSpent) {
-      await _loadEnded?.future;
-      return;
-    }
     try {
+      if (_loadSpent) {
+        await _loadEnded?.future;
+        return;
+      }
       final patchDir = await _getPatchDir();
       if (patchDir == null) return;
       final patchFile = File('$patchDir/$_patchFilename');

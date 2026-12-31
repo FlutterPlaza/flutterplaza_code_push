@@ -1068,32 +1068,6 @@ void main() {
       expect(toldSession, 1);
       expect(toldByHand, 0);
     });
-
-    test(
-        'when it fails the format check, is turned away without the '
-        'runtime being asked, and no restart is announced', () async {
-      installedByAnEarlierRun('a');
-      publish('x', bytes: _malformed('x'));
-      final write = holdPatchWrite = Completer<void>();
-      final fetching = check();
-      await until(() => model.patchRequests == 1, 'the download');
-
-      startSession();
-      await until(
-        () => statuses.contains(CodePush.statusPatchActive),
-        'the session loading the patch on disk',
-      );
-
-      write.complete();
-      expect(await fetching, isFalse);
-
-      expect(runtime.handed, <String>['a']);
-      expect(CodePush.status.value, startsWith('Patch format is unexpected'));
-      expect(CodePush.isRestartPending, isFalse);
-      expect(toldSession, 0);
-      expect(toldByHand, 0);
-      expect(failuresReported(), <Object?>['patch-x']);
-    });
   });
 
   group('what the app is shown', () {
@@ -1151,6 +1125,41 @@ void main() {
       expect(CodePush.status.value, CodePush.statusPatchActive);
       expect(CodePush.isRestartPending, isFalse);
       expect(toldByHand, 0);
+    });
+
+    test(
+        'a container that fails the format check is turned away before '
+        'anything is written: an installed patch that was not loaded yet '
+        'stays where it is, and is the one a session then loads', () async {
+      installedByAnEarlierRun('a');
+      publish('x', bytes: _malformed('x'));
+
+      // A check made by hand gets in before any session has loaded the
+      // installed patch.
+      expect(await check(), isFalse);
+
+      expect(runtime.handed, isEmpty);
+      expect(onDisk(), 'a');
+      expect(record('patch_info.json')?['patch_id'], 'patch-a');
+      expect(record('patch_info.json')?['patch_hash'], _hashOf('a'));
+      expect(record('installed_patch_identity.json')?['patch_id'], 'patch-a');
+      expect(markedAsRolledBack(), 'patch-x');
+      expect(failuresReported(), <Object?>['patch-x']);
+      expect(CodePush.status.value,
+          startsWith('Patch format is unexpected — not installed.'));
+      expect(CodePush.isRestartPending, isFalse);
+      expect(engine.installs, 0);
+      expect(engine.rollbacks, 0);
+
+      startSession();
+      await until(
+        () => statuses.contains(CodePush.statusPatchActive),
+        'the session loading the patch on disk',
+      );
+      expect(runtime.handed, <String>['a']);
+      expect(toldSession, 0);
+      expect(toldByHand, 0);
+      expect(failuresReported(), <Object?>['patch-x']);
     });
 
     test('a download that fails, or one that does not match its hash',
