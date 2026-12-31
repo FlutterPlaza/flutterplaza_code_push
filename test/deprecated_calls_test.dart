@@ -129,8 +129,8 @@ void main() {
     }
 
     test(
-        'no other member of the library is marked (raise this count when '
-        'one is deprecated on purpose)', () {
+        'lib/src/code_push.dart carries no other @Deprecated( annotation '
+        '(raise this count when one is added on purpose)', () {
       expect(
         '@Deprecated('.allMatches(source),
         hasLength(useInstead.length),
@@ -146,19 +146,34 @@ void main() {
       final end = readme.indexOf('\n## ', start);
       final section = readme.substring(start, end == -1 ? readme.length : end);
       expect(section, contains('| Call | What it does on current engines |'));
-      // Each row: the call, then what it does today.
-      const rows = <String, String>{
-        'CodePush.checkForUpdate()':
-            'Reports no update: it does not contact the update server. '
-                'Throws on an engine without code push.',
-        'CodePush.checkForUpdatePeriodically()':
-            'Never calls its callback: it is built on `checkForUpdate()`.',
-        'CodePush.downloadAndApply()': 'Throws: it does not download a patch.',
-        'CodePush.patchCount': 'Never returns a value: it throws.',
-        'CodePush.cleanupOldPatches()': 'Never returns a value: it throws.',
+      // Each row in full: the call, what it does today, what to use.
+      const orCheck = '`CodePush.init`, `CodePushOverlay`, or '
+          '`CodePush.checkAndInstall()`';
+      const rows = <String, (String, String)>{
+        'CodePush.checkForUpdate()': (
+          'Reports no update: it does not contact the update server. '
+              'Throws on an engine without code push.',
+          orCheck,
+        ),
+        'CodePush.checkForUpdatePeriodically()': (
+          'Never calls its callback: it is built on `checkForUpdate()`.',
+          '`CodePush.init` (its `interval`) or `CodePushOverlay`',
+        ),
+        'CodePush.downloadAndApply()': (
+          'Throws: it does not download a patch.',
+          orCheck,
+        ),
+        'CodePush.patchCount': (
+          'Never returns a value: it throws.',
+          'No replacement',
+        ),
+        'CodePush.cleanupOldPatches()': (
+          'Never returns a value: it throws.',
+          'No replacement',
+        ),
       };
-      for (final MapEntry(key: call, value: does) in rows.entries) {
-        expect(section, contains('| `$call` | $does |'));
+      for (final MapEntry(key: call, value: (does, instead)) in rows.entries) {
+        expect(section, contains('| `$call` | $does | $instead |\n'));
       }
     });
   });
