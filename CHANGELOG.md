@@ -2,11 +2,15 @@
 
 - `CodePush.init(...)` in `main()` now combines with `CodePushOverlay`: the
   overlay takes over the update cycle and shows the banner for the first patch.
+  An `onUpdateReady` passed to that `init` is no longer called once the overlay
+  is mounted -- show your restart prompt from the overlay's `bannerBuilder`
+  instead.
 - `CodePushOverlay` keeps its update checks, and still shows the banner for a
   patch that was downloading, when it is re-keyed or remounted.
-- A rate-limited update check is retried automatically after the wait the
-  server asks for; `CodePush.status` shows `Rate limited…` for it rather than
-  `No update (204)`.
+- When the server rate-limits an update check, `CodePush.status` shows
+  `Rate limited…` rather than `No update (204)`, and a session that has no
+  answer yet repeats the check automatically after the wait the server asks
+  for.
 - Adds `CodePush.statusPatchActive`, a named constant for the
   `'Patch active'` status value (value unchanged).
 - Overlapping `checkAndInstall` calls now report their own reason
