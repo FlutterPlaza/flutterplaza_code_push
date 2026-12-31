@@ -272,7 +272,7 @@ abstract final class CodePush {
   /// On-disk filename of the active patch. Differs by platform so
   /// each platform's load path can find its own artifact.
   static String get _patchFilename =>
-      Platform.isIOS ? 'patch.bytecode' : 'patch.vmcode';
+      _isIOS ? 'patch.bytecode' : 'patch.vmcode';
 
   /// Expected first 4 bytes of every iOS patch payload after
   /// unwrapping the on-disk header. Opaque format marker.
@@ -360,6 +360,13 @@ abstract final class CodePush {
   /// `key:` prefix — not the auto-parsed value here.)
   static final ValueNotifier<Object?> moduleResult = ValueNotifier(null);
   static bool _moduleLoaded = false;
+
+  /// Test-only: stands in for the runtime's load call in host unit tests,
+  /// where there is no runtime to load a patch. It is handed the payload
+  /// the runtime would have been handed, and what it returns or throws is
+  /// taken as the runtime's answer.
+  @visibleForTesting
+  static Future<Object?> Function(Uint8List payload)? debugLoadModuleOverride;
 
   /// Identity of the module that is loaded in THIS VM right now (iOS).
   /// Distinct from `patch_info.json`, which describes the patch
@@ -644,7 +651,7 @@ abstract final class CodePush {
       // active/pending" semantics, so promoting it into the quarantine
       // marker here would quarantine the RUNNING GOOD patch if a
       // breadcrumb ever appeared (restored backup, future engine change).
-      if (!Platform.isIOS) {
+      if (!_isIOS) {
         final quarantineDir = await _getPatchDir();
         if (epoch != _initEpoch) return;
         if (quarantineDir != null) {
@@ -1409,7 +1416,7 @@ abstract final class CodePush {
       fetching = false;
 
       status.value = 'Installing (${patchBytes.length}B)...';
-      if (Platform.isIOS) {
+      if (_isIOS) {
         final patchDir = await _getPatchDir();
         if (_moduleLoaded) {
           // A module is already active in this VM. If the offer is the
@@ -2040,6 +2047,13 @@ abstract final class CodePush {
     }
   }
 
+  /// Test-only: forgets what this run of the app has loaded, as a restart
+  /// of the app does.
+  @visibleForTesting
+  static void debugForgetLoadedModule() {
+    debugModuleLoadedForTesting = false;
+  }
+
   @visibleForTesting
   static IosLoadedSessionDecision debugDecideLoadedSessionOffer({
     required bool offerMatchesDisk,
@@ -2193,6 +2207,14 @@ abstract final class CodePush {
   @visibleForTesting
   static bool debugForceAndroidPlatform = false;
 
+  /// Test-only: makes this an iOS build as far as the client can tell,
+  /// in host unit tests, where `Platform.isIOS` is always false.
+  @visibleForTesting
+  static bool debugForceIosPlatform = false;
+
+  /// Whether this is an iOS build.
+  static bool get _isIOS => debugForceIosPlatform || Platform.isIOS;
+
   /// Baseline-hash mismatch pairs (`expected|actual`) already reported to
   /// the server this session, so periodic checks don't repeat identical
   /// telemetry every poll cycle.
@@ -2332,7 +2354,7 @@ abstract final class CodePush {
   static Future<String?> _readBaselineId() async {
     if (_cachedBaselineId != null) return _cachedBaselineId;
     try {
-      if (!Platform.isIOS) return null;
+      if (!_isIOS) return null;
       final id = await _pluginChannel
           .invokeMethod<String>('getBaselineId')
           .timeout(const Duration(seconds: 2));
@@ -2401,7 +2423,7 @@ abstract final class CodePush {
         }
         return null;
       }
-      if (!Platform.isIOS) return null;
+      if (!_isIOS) return null;
 
       // On iOS, Platform.resolvedExecutable points at
       // `Runner.app/Runner`. Its sibling at
@@ -2739,7 +2761,7 @@ abstract final class CodePush {
   }
 
   static String get _platform {
-    if (Platform.isIOS) return 'ios';
+    if (_isIOS) return 'ios';
     if (Platform.isAndroid) return 'android';
     if (Platform.isMacOS) return 'macos';
     if (Platform.isLinux) return 'linux';
@@ -2834,9 +2856,15 @@ abstract final class CodePush {
       // already present in the baseline). That is a valid no-op, not a
       // failure, and must NOT trigger rollback — rolling back would
       // cause the next check to re-download, re-load, and loop tightly.
-      final rawResult = await ui
-          // ignore: undefined_function
-          .codePushLoadModule(Uint8List.fromList(payload));
+      final loadOverride = debugLoadModuleOverride;
+      final Object? rawResult;
+      if (loadOverride != null) {
+        rawResult = await loadOverride(Uint8List.fromList(payload));
+      } else {
+        rawResult = await ui
+            // ignore: undefined_function
+            .codePushLoadModule(Uint8List.fromList(payload));
+      }
 
       // A `false` return is the one non-throw value we refuse: no
       // engine build uses it to mean success, so if one ever signals
@@ -2918,7 +2946,7 @@ abstract final class CodePush {
     required String serverUrl,
     required String appId,
   }) async {
-    if (!Platform.isIOS || _moduleLoaded) return;
+    if (!_isIOS || _moduleLoaded) return;
     try {
       final patchDir = await _getPatchDir();
       if (patchDir == null) return;
@@ -3055,7 +3083,7 @@ abstract final class CodePush {
 
   static Future<void> _runCrashProtectionImpl() async {
     debugCrashProtectionRuns++;
-    if (!Platform.isIOS) return; // Engine handles non-iOS.
+    if (!_isIOS) return; // Engine handles non-iOS.
     try {
       final patchDir = await _getPatchDir();
       if (patchDir == null) return;
@@ -3090,7 +3118,7 @@ abstract final class CodePush {
       // Engine updater may be null (iOS). Handle in Dart.
     }
     // Also reset in Dart for iOS.
-    if (Platform.isIOS) {
+    if (_isIOS) {
       try {
         final patchDir = await _getPatchDir();
         if (patchDir != null) _iosResetBootCounter(patchDir);
@@ -3192,7 +3220,7 @@ abstract final class CodePush {
     // Fallback for iOS when the custom engine isn't present.
     // Directory.systemTemp on iOS returns <data-container>/tmp/.
     // The data container root is the parent of tmp.
-    if (Platform.isIOS) {
+    if (_isIOS) {
       try {
         final dataContainer = Directory.systemTemp.parent.path;
         final local = '$dataContainer/Library/Application Support/code_push';
