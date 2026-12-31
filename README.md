@@ -182,12 +182,16 @@ prompt. One announcement per session; widgets with several listeners
 should observe `CodePush.status` / `CodePush.moduleResult` instead.
 
 If the server reports that this device checked too recently, the call returns
-`false` with a `Rate limited` status. That is not "no update". When it leaves a
-running session (`CodePush.init` or the overlay) with this configuration
-without an answer -- typically its first check after the app was reopened --
-the check is repeated automatically once the wait the server asked for has
-passed, and the status reads `Rate limited — retrying in 600s`. A session that
-already has its answer just checks again at its next regular check.
+`false` with a `Rate limited` status. That is not "no update". When the app has
+not had the server's answer for this configuration since it was started --
+typically on the first check after the app was reopened -- a running session
+(`CodePush.init` or the overlay) repeats the check automatically once the wait
+the server asked for has passed, and the status reads
+`Rate limited — retrying in 600s`. When the app already has that answer, the
+check simply came too soon: nothing is scheduled, and the session asks again at
+its next regular check. This holds across sessions: for an overlay that is
+mounted again a moment after the answer, the first check is told to wait and no
+repeat is scheduled.
 
 ### `CodePush.checkForUpdate()`
 
@@ -378,6 +382,11 @@ it still has in flight — and the banner appears for the patch that check
 installs. An `onUpdateReady` passed to that `init` is called only for an
 install that completes before the overlay mounts; from then on the banner is
 the prompt, so show your own from `bannerBuilder`.
+
+Mount one `CodePushOverlay`, at the root of the app. Each overlay starts the
+update cycle when it mounts and ends it when it unmounts, so of two mounted at
+the same time -- one per route, say -- the one that stays is left without its
+periodic checks once the other goes.
 
 To run the update cycle without the overlay, call `CodePush.init` and prompt
 for the restart from its `onUpdateReady`. `CodePush.checkAndInstall` adds one

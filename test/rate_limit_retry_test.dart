@@ -545,6 +545,71 @@ void main() {
       );
     });
 
+    testWidgets(
+        'it never arrived: the check that asked for it timed out, after '
+        'the session had an earlier answer', (tester) async {
+      await mountWithNothingPublished(tester);
+
+      // The window passes and a patch is published. The next check is
+      // answered with the offer — the device's turn is used — and the
+      // answer never arrives.
+      await advance(tester, const Duration(minutes: 11));
+      model.patch = utf8.encode('published-later');
+      model.holdUpdates = Completer<void>();
+      await resume(tester);
+      expect(model.outcomes, <String>['no_patch', 'offer']);
+      model.holdUpdates = null;
+      await advance(tester, CodePush.debugHttpRequestTimeout);
+      expect(CodePush.status.value, startsWith('Error: TimeoutException'));
+      expect(engine.installs, 0);
+
+      // The next check, inside the window, is declined on account of an
+      // answer the app never got. What the session was told before is
+      // older than that: the wait is worth sitting out.
+      await advance(tester, const Duration(minutes: 1));
+      await resume(tester);
+      expect(model.outcomes, <String>['no_patch', 'offer', 'rate_limited']);
+      expect(CodePush.status.value, 'Rate limited — retrying in 510s');
+
+      await advance(tester, const Duration(seconds: 510));
+      expect(
+        summary(),
+        'updates=4 outcomes=[no_patch, offer, rate_limited, offer] '
+        'downloads=1 installs=1',
+      );
+      expect(find.text(banner), findsOneWidget);
+    });
+
+    testWidgets(
+        'an error came back in its place, after the session had an '
+        'earlier answer', (tester) async {
+      await mountWithNothingPublished(tester);
+
+      // The window passes and a patch is published. The next check is
+      // answered with the offer — the device's turn is used — and what
+      // comes back to the app is a gateway's error.
+      await advance(tester, const Duration(minutes: 11));
+      model.patch = utf8.encode('published-later');
+      model.lostAnswerReplies.add(const ModelReply(HttpStatus.badGateway));
+      await resume(tester);
+      expect(model.outcomes, <String>['no_patch', 'offer']);
+      expect(CodePush.status.value, 'No update (502)');
+      expect(model.patchRequests, 0);
+
+      await advance(tester, const Duration(minutes: 1));
+      await resume(tester);
+      expect(model.outcomes, <String>['no_patch', 'offer', 'rate_limited']);
+      expect(CodePush.status.value, 'Rate limited — retrying in 540s');
+
+      await advance(tester, const Duration(seconds: 540));
+      expect(
+        summary(),
+        'updates=4 outcomes=[no_patch, offer, rate_limited, offer] '
+        'downloads=1 installs=1',
+      );
+      expect(find.text(banner), findsOneWidget);
+    });
+
     // A check is dropped when a session that has yet to decide whether
     // updates are allowed for this install takes over. What it had from
     // the server is dropped with it — on the wire still, or already being

@@ -66,6 +66,13 @@ class UpdateServerModel {
   /// `scripted`.
   final List<ModelReply> scriptedReplies = <ModelReply>[];
 
+  /// What reaches the client in place of the model's answer to the next
+  /// checks — one each, in order. The model answers as it would have:
+  /// the outcome is recorded and the device's turn is used. For an answer
+  /// lost on its way back: a gateway's error for a check the server did
+  /// take.
+  final List<ModelReply> lostAnswerReplies = <ModelReply>[];
+
   /// What a patch download is answered with. Anything but 200 models a
   /// download that fails.
   int downloadStatus = HttpStatus.ok;
@@ -125,6 +132,9 @@ class UpdateServerModel {
     if (scriptedReplies.isNotEmpty) {
       outcomes.add('scripted');
       reply = scriptedReplies.removeAt(0);
+    } else if (lostAnswerReplies.isNotEmpty) {
+      _decide(uri);
+      reply = lostAnswerReplies.removeAt(0);
     } else {
       reply = _decide(uri);
     }

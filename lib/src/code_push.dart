@@ -124,8 +124,9 @@ abstract final class CodePush {
   /// The configuration the server's latest answer was about — an
   /// offer, or "nothing for you" — when this run of the app read that
   /// answer and saw it through. Null when there is none, or when the
-  /// latest one came to nothing: it was dropped with its check, or the
-  /// patch it offered was not fetched.
+  /// latest one came to nothing: it was dropped with its check, the
+  /// patch it offered was not fetched, or a later check asked and was
+  /// left without a reply.
   ///
   /// It tells a check that came too soon from one that is still owed
   /// an answer. The server answers a device only so often, and a check
@@ -751,8 +752,9 @@ abstract final class CodePush {
   }
 
   /// The server's latest answer came to nothing: it was dropped with
-  /// its check, or the patch it offered was not fetched. Nothing is
-  /// settled any more. That holds whichever configuration the answer
+  /// its check, the patch it offered was not fetched, or it never
+  /// arrived — the check that asked for it failed on the way. Nothing
+  /// is settled any more. That holds whichever configuration the answer
   /// was about — it used the device's turn all the same, so what was
   /// settled before is no longer what the server's waits run from.
   static void _reopen() => _settledTarget = null;
@@ -896,6 +898,8 @@ abstract final class CodePush {
     // failure (see [_Reply]). Reported to any caller waiting on the
     // guard, which asks again only if it did not.
     var answered = false;
+    // True once this check's request has gone out.
+    var asked = false;
     // True while this check is fetching the patch it was offered.
     var fetching = false;
     try {
@@ -943,6 +947,7 @@ abstract final class CodePush {
         status.value = 'Check superseded by a newer init';
         return false;
       }
+      asked = true;
       final r = await _httpGet(url);
       final reply = _replyKind(r);
       // Recorded before anything else can end this check: a caller
@@ -1412,7 +1417,11 @@ abstract final class CodePush {
       status.value = 'Error: $e';
       return false;
     } finally {
-      if (fetching) _reopen();
+      // The patch was not fetched, or the check asked and nothing the
+      // server said came back — an error in its place, or no reply at
+      // all. The server may have answered all the same, and that answer
+      // is one the app does not have.
+      if (fetching || (asked && !answered)) _reopen();
       _checkInFlight = false;
       _checkDone = null;
       checkDone.complete(answered);
