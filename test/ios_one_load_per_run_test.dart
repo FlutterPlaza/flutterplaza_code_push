@@ -681,7 +681,10 @@ void main() {
       expect(runtime.handed, <String>['a']);
       expect(onDisk(), 'b');
       expect(record('patch_info.json')?['patch_id'], 'patch-b');
+      expect(record('patch_info.json')?['patch_hash'], _hashOf('b'));
       expect(record('installed_patch_identity.json')?['patch_id'], 'patch-b');
+      expect(CodePush.status.value,
+          startsWith('Patch format is unexpected — not installed.'));
       expect(CodePush.isRestartPending, isTrue);
       expect(launchesCounted(), '0');
     });
@@ -761,6 +764,36 @@ void main() {
       await sessionCheckEndsWith(alreadyInstalled);
       expect(runtime.handed, <String>['a', 'b']);
       expect(statuses, contains(CodePush.statusPatchActive));
+    });
+
+    test(
+        'a container that is no patch is not marked while the load is '
+        'still out; when the load then fails, each of the two is reported '
+        'once', () async {
+      await patchAIsLoading();
+
+      publish('x', bytes: _malformed('x'));
+      expect(await check(), isFalse);
+      expect(markedAsRolledBack(), isNull);
+      expect(failuresReported(), isEmpty);
+
+      runtime.turnsDown.add('a');
+      hold.complete();
+      expect(await loading, isFalse);
+      expect(markedAsRolledBack(), 'patch-a');
+      expect(failuresReported(), <Object?>['patch-a']);
+
+      // The load has ended: the container is now turned away for good.
+      expect(await check(), isFalse);
+      expect(markedAsRolledBack(), 'patch-x');
+      expect(failuresReported(), <Object?>['patch-a', 'patch-x']);
+      final fetched = model.patchRequests;
+
+      expect(await check(), isFalse);
+      expect(model.patchRequests, fetched,
+          reason: 'a container that was turned away is not fetched again');
+      expect(failuresReported(), <Object?>['patch-a', 'patch-x']);
+      expect(runtime.handed, <String>['a']);
     });
 
     test(

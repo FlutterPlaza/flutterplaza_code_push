@@ -1499,14 +1499,19 @@ abstract final class CodePush {
               // guard, and persisting a malformed container would
               // destroy the WORKING patch's bytes and strand the device
               // on baseline at the next cold start.
-              if (!_moduleLoaded) {
-                // No patch is running: this run's load failed, or has
-                // not ended. The container is turned away as it is when
-                // it is the first of a run — marked, so that it is not
-                // fetched again at every check, and reported once —
+              if (!_moduleLoaded && (_loadEnded?.isCompleted ?? true)) {
+                // No patch is running and none is loading: this run's
+                // load failed. The container is turned away as it is
+                // when it is the first of a run — marked, so that it is
+                // not fetched again at every check, and reported once —
                 // except that nothing on disk is touched: what is there
-                // is a patch saved for the next launch, or the one that
-                // is loading.
+                // is a patch saved for the next launch.
+                //
+                // While the load is still out nothing is marked here:
+                // if that load fails, its own mark would replace this
+                // one and the container would be reported a second time
+                // at the next check. It is turned away again, for good,
+                // once the load has ended.
                 if (patchDir != null) {
                   _markRolledBack(patchDir, patchId, offerHash);
                 }
