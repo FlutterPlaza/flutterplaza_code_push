@@ -45,6 +45,7 @@ void main() {
   late Directory patchDir;
   late FakeEngine engine;
   late UpdateServerModel model;
+  late InProcessHttp http;
   HttpOverrides? savedOverrides;
 
   setUp(() {
@@ -56,7 +57,8 @@ void main() {
       window: const Duration(minutes: 10),
     );
     savedOverrides = HttpOverrides.current;
-    HttpOverrides.global = InProcessHttp(model);
+    http = InProcessHttp(model);
+    HttpOverrides.global = http;
     // Every test is a new run of the app: nothing is remembered from the
     // checks of the one before.
     CodePush.debugResetBaselineHashCache();
@@ -107,6 +109,17 @@ void main() {
   /// The app returns to the foreground, which makes the overlay check.
   Future<void> resume(WidgetTester tester) async {
     binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await settle(tester);
+  }
+
+  /// The app returns to the foreground with no connection: the overlay's
+  /// check fails before anything is sent, and the server never sees it.
+  Future<void> resumeOffline(WidgetTester tester) async {
+    final connection = http.holdConnection = Completer<void>();
+    binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await settle(tester);
+    http.holdConnection = null;
+    connection.completeError(const SocketException('no route to host'));
     await settle(tester);
   }
 
@@ -439,6 +452,26 @@ void main() {
 
       await advance(tester, const Duration(minutes: 30));
       expect(model.updateRequests, hasLength(3));
+    });
+
+    testWidgets(
+        'a check that could not connect in the meantime: the server never '
+        'saw it, so the answer the app has is still the latest',
+        (tester) async {
+      await mountWithNothingPublished(tester);
+
+      await advance(tester, const Duration(minutes: 4));
+      await resumeOffline(tester);
+      expect(CodePush.status.value, startsWith('Error: SocketException'));
+      expect(model.updateRequests, hasLength(1));
+
+      await advance(tester, const Duration(minutes: 1));
+      await resume(tester);
+      expect(model.outcomes, <String>['no_patch', 'rate_limited']);
+      expect(CodePush.status.value, 'Rate limited');
+
+      await advance(tester, const Duration(minutes: 30));
+      expect(model.updateRequests, hasLength(2));
     });
 
     testWidgets('an overlay that is mounted again inside the window',

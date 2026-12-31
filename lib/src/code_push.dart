@@ -125,8 +125,8 @@ abstract final class CodePush {
   /// offer, or "nothing for you" — when this run of the app read that
   /// answer and saw it through. Null when there is none, or when the
   /// latest one came to nothing: it was dropped with its check, the
-  /// patch it offered was not fetched, or a later check asked and was
-  /// left without a reply.
+  /// patch it offered was not fetched, or a later check reached the
+  /// server and was left without its reply.
   ///
   /// It tells a check that came too soon from one that is still owed
   /// an answer. The server answers a device only so often, and a check
@@ -753,8 +753,8 @@ abstract final class CodePush {
 
   /// The server's latest answer came to nothing: it was dropped with
   /// its check, the patch it offered was not fetched, or it never
-  /// arrived — the check that asked for it failed on the way. Nothing
-  /// is settled any more. That holds whichever configuration the answer
+  /// arrived — the check that asked for it reached the server and
+  /// failed on the way back. Nothing is settled any more. That holds whichever configuration the answer
   /// was about — it used the device's turn all the same, so what was
   /// settled before is no longer what the server's waits run from.
   static void _reopen() => _settledTarget = null;
@@ -898,7 +898,8 @@ abstract final class CodePush {
     // failure (see [_Reply]). Reported to any caller waiting on the
     // guard, which asks again only if it did not.
     var answered = false;
-    // True once this check's request has gone out.
+    // True once this check's request was on its way to the server: the
+    // connection was open. A check that could not connect asked nothing.
     var asked = false;
     // True while this check is fetching the patch it was offered.
     var fetching = false;
@@ -947,8 +948,7 @@ abstract final class CodePush {
         status.value = 'Check superseded by a newer init';
         return false;
       }
-      asked = true;
-      final r = await _httpGet(url);
+      final r = await _httpGet(url, onConnected: () => asked = true);
       final reply = _replyKind(r);
       // Recorded before anything else can end this check: a caller
       // waiting on the guard needs to know whether the server answered,
@@ -1417,10 +1417,10 @@ abstract final class CodePush {
       status.value = 'Error: $e';
       return false;
     } finally {
-      // The patch was not fetched, or the check asked and nothing the
-      // server said came back — an error in its place, or no reply at
-      // all. The server may have answered all the same, and that answer
-      // is one the app does not have.
+      // The patch was not fetched, or the check reached the server and
+      // nothing the server said came back — an error in its place, or
+      // no reply at all. The server may have answered all the same, and
+      // that answer is one the app does not have.
       if (fetching || (asked && !answered)) _reopen();
       _checkInFlight = false;
       _checkDone = null;
@@ -3640,7 +3640,10 @@ _Reply _replyKind(_HttpResult r) {
   return _Reply.failed;
 }
 
-Future<_HttpResult> _httpGet(String url) async {
+/// GETs [url]. [onConnected] is called once the connection is open and
+/// the request is about to be sent: from then on the server may see it,
+/// whatever becomes of the reply.
+Future<_HttpResult> _httpGet(String url, {void Function()? onConnected}) async {
   // connectionTimeout only bounds establishing the connection; a server
   // that accepts and then stalls would otherwise hang this await forever
   // — and with the single-flight guard in checkAndInstall, one such
@@ -3654,6 +3657,7 @@ Future<_HttpResult> _httpGet(String url) async {
   final client = HttpClient()..connectionTimeout = const Duration(seconds: 10);
   try {
     final request = await client.getUrl(Uri.parse(url)).timeout(timeout);
+    onConnected?.call();
     final response = await request.close().timeout(timeout);
     if (response.contentLength > maxBytes) {
       return const _HttpResult(-1, '', <int>[]);

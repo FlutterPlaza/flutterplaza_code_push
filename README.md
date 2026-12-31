@@ -191,7 +191,9 @@ the server asked for has passed, and the status reads
 check simply came too soon: nothing is scheduled, and the session asks again at
 its next regular check. This holds across sessions: for an overlay that is
 mounted again a moment after the answer, the first check is told to wait and no
-repeat is scheduled.
+repeat is scheduled. A check that reached the server and came back with an
+error, or not at all, leaves the app without the latest answer -- the server
+may have given one -- so the repeat is scheduled then too.
 
 ### `CodePush.checkForUpdate()`
 
