@@ -310,16 +310,13 @@ void main() {
       );
 
       model.holdUpdates!.complete();
-      await waitFor(
-        () =>
-            engine.installs > 0 ||
-            statuses.contains('Check superseded by a newer init'),
-      );
       await settle();
 
       expect(summary(), 'updates=1 outcomes=[offer] downloads=0 installs=0',
           reason: 'updates are off for this install: the earlier '
               'session\'s check must not deliver a patch');
+      expect(CodePush.status.value, startsWith('OTA off'),
+          reason: 'the check that stopped leaves the reason it stopped for');
     });
 
     test(

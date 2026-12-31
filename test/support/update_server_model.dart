@@ -386,11 +386,16 @@ class FakeEngine {
   int installsStarted = 0;
   int installs = 0;
   int launchSuccessReports = 0;
+
+  /// Rollbacks asked for — whether or not there was a patch to remove.
   int rollbacks = 0;
 
   /// Set to park an install inside the engine — past the client's last
   /// network step — until the completer completes.
   Completer<void>? holdInstall;
+
+  /// Set to park a rollback inside the engine in the same way.
+  Completer<void>? holdRollback;
 
   Future<Object?> handle(MethodCall call) async {
     switch (call.method) {
@@ -409,8 +414,12 @@ class FakeEngine {
         return true;
       case 'CodePush.rollback':
         rollbacks++;
-        if (_patchFile.existsSync()) _patchFile.deleteSync();
-        return true;
+        await holdRollback?.future;
+        // Answered as the client expects of an engine: true when a patch
+        // was removed, false when there was none.
+        final installed = _patchFile.existsSync();
+        if (installed) _patchFile.deleteSync();
+        return installed;
     }
     return null;
   }

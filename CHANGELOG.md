@@ -19,6 +19,10 @@
 - Overlapping `checkAndInstall` calls now report their own reason
   ("A check is already running") in `CodePush.status` instead of surfacing the
   other check's state.
+- **Behavior change:** `disableOnPlayStoreInstalls` now covers every update
+  check on a Play Store install, including the one `CodePushOverlay` makes when
+  the app returns from the background and `CodePush.checkAndInstall` calls of
+  your own: they send nothing and return `false`.
 - `CodePushOverlay.bannerBuilder`: return a widget to show no banner
   (`const SizedBox.shrink()`) — it never accepted `null`. Keep side effects out
   of the builder; wire the handed `onRestart`/`onDismiss` to your UI instead.

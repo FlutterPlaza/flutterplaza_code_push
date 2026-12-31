@@ -163,11 +163,66 @@ abstract final class CodePush {
   }
 
   /// [_liveSession] once its update flow is running. Null while the
-  /// store-install gate is still deciding, and for good when the gate
-  /// keeps updates off.
+  /// session is still finding out whether this is a store install it
+  /// leaves to the store, and for good when it is one.
   static _UpdateSession? get _activeSession {
     final session = _liveSession;
     return session != null && session.flowStarted ? session : null;
+  }
+
+  /// What [status] reads while the store-install opt-out keeps updates
+  /// off, and once it has removed a patch.
+  static const String _statusStoreInstallOff =
+      'OTA off (store-installed build)';
+  static const String _statusStoreInstallOffPatchRemoved =
+      '$_statusStoreInstallOff — patch removed';
+
+  /// Whether the app has said to leave updates to the store on store
+  /// installs: the most recent [init] set `disableOnPlayStoreInstalls`.
+  ///
+  /// That session need not be running any more. Until another [init]
+  /// says otherwise it is the app's last word, and it holds for every
+  /// check — the session's own, the overlay's, a retry, one made by
+  /// hand. An app that has started no session in this run has said
+  /// nothing, and its checks are not held back.
+  static bool get _storeOptOutDeclared =>
+      _latestSession?.disableOnPlayStoreInstalls ?? false;
+
+  /// Whether the opt-out, which is declared (see
+  /// [_storeOptOutDeclared]), keeps updates off for this install: the
+  /// installer is the store. Asked only when it is declared, so that a
+  /// check made without the option waits on nothing here.
+  ///
+  /// While the installer is still being looked up the answer is not
+  /// known, and the caller waits for it: a check must not go out on a
+  /// store install, and must not be thrown away on any other. The wait
+  /// is bounded by the lookup's own time limit (see
+  /// [isPlayStoreInstall]). A lookup that fails reads as "not a store
+  /// install" for this one question; the next check asks again.
+  static Future<bool> _storeOptOutKeepsUpdatesOff() async {
+    final storeInstall = await isPlayStoreInstall();
+    // A session may have started while the device was being asked, and
+    // it is the app's last word now: without the option, the check goes.
+    return storeInstall && _storeOptOutDeclared;
+  }
+
+  /// Whether the opt-out is known to keep updates off for this install:
+  /// it is declared and the installer lookup has answered "the store".
+  /// Unlike [_storeOptOutKeepsUpdatesOff] this never waits — it is for
+  /// code that reacts to the outcome, not for a check about to go out.
+  static bool get _storeOptOutInEffect =>
+      _storeOptOutDeclared && (_cachedIsPlayInstall ?? false);
+
+  /// Leaves the reason a check stopped short as its last [status]: the
+  /// store-install opt-out when [keptOffByStoreOptOut], a newer session
+  /// otherwise. A status that already tells of the opt-out is kept — it
+  /// may also say that a patch was removed.
+  static void _leaveStoppedStatus({required bool keptOffByStoreOptOut}) {
+    if (!keptOffByStoreOptOut) {
+      status.value = 'Check superseded by a newer init';
+    } else if (!status.value.startsWith(_statusStoreInstallOff)) {
+      status.value = _statusStoreInstallOff;
+    }
   }
 
   /// Maximum consecutive failed boots before auto-rollback.
@@ -366,6 +421,17 @@ abstract final class CodePush {
   /// [disableOnPlayStoreInstalls] keeps updates off for the new one;
   /// with a different configuration it is abandoned and the new
   /// session runs its own.
+  ///
+  /// With [disableOnPlayStoreInstalls], a build installed from the Play
+  /// Store is updated through the store only. No update check is made
+  /// on it — not by this session, not by [CodePushOverlay] when the app
+  /// returns from the background, not by a [checkAndInstall] call of
+  /// your own — nothing is downloaded or installed, a patch installed
+  /// earlier is removed, and [status] starts with
+  /// `'OTA off (store-installed build)'`. Builds installed any other
+  /// way are not affected. The setting holds for every check from then
+  /// on, also after [dispose], until the next [init] or
+  /// [CodePushOverlay] says otherwise.
   static void init({
     String serverUrl = defaultServerUrl,
     required String appId,
@@ -430,16 +496,18 @@ abstract final class CodePush {
         releaseVersion: releaseVersion,
         channel: channel,
       ),
+      disableOnPlayStoreInstalls: disableOnPlayStoreInstalls,
       onUpdateReady: onUpdateReady,
     );
     _latestSession = session;
     unawaited(() async {
       // Developer-selected store-only mode: when enabled and this build
       // was installed from the Play Store, OTA stays off for the whole
-      // session — no server checks — and any patch left over from
-      // before the setting shipped is removed so the device runs the
-      // store baseline. Detection failure leaves OTA enabled: a build
-      // without the plugin (debug, sideload) is not a store install.
+      // session — no server checks, whoever asks for one (see
+      // [checkAndInstall]) — and any patch left over from before the
+      // setting shipped is removed so the device runs the store
+      // baseline. Detection failure leaves OTA enabled: a build without
+      // the plugin (debug, sideload) is not a store install.
       if (disableOnPlayStoreInstalls && await isPlayStoreInstall()) {
         // Stale-session check after EVERY await in this branch: its
         // side effects (a telemetry POST, a patch deletion) must never
@@ -447,7 +515,7 @@ abstract final class CodePush {
         // lookup was in flight — a stale rollback could even delete a
         // patch a newer session just installed.
         if (epoch != _initEpoch) return;
-        status.value = 'OTA off (store-installed build)';
+        status.value = _statusStoreInstallOff;
         // A native crash-loop rollback recorded before Dart started is
         // still history worth reporting (and its marker worth
         // clearing), even though OTA is off from here on.
@@ -459,7 +527,7 @@ abstract final class CodePush {
           // throws when there is nothing to remove — the common,
           // healthy case, swallowed below.
           await rollback();
-          status.value = 'OTA off (store-installed build) — patch removed';
+          status.value = _statusStoreInstallOffPatchRemoved;
         } catch (_) {
           // Nothing to revert.
         }
@@ -468,11 +536,10 @@ abstract final class CodePush {
       // A dispose() or a newer init() during the await above owns the
       // session now — don't start timers for a stale one.
       if (epoch != _initEpoch) return;
-      // From here on updates are on for this session, which is what
-      // lets a check that was already in flight carry on for it (see
-      // [_isSuperseded]). Until this line — while the store-install
-      // gate above is still deciding, and for good when it returned
-      // early — such a check stops instead.
+      // From here on the session runs its update flow: it has checks
+      // of its own, a retry when one is rate-limited, and a listener
+      // for an install that lands (see [_activeSession],
+      // [_announceRestartPending]).
       session.flowStarted = true;
       _startUpdateFlow(
         serverUrl: serverUrl,
@@ -623,21 +690,23 @@ abstract final class CodePush {
   /// (a bare [dispose]): the work is still wanted, there is just no
   /// one to tell.
   ///
-  /// A later session with the same target that runs its update flow
-  /// does not stop the check either: it would ask the server the very
-  /// same question, and the server answers a device only so often, so
-  /// an answer already on its way must not be thrown away.
+  /// A later session with the same target does not stop the check
+  /// either: it would ask the server the very same question, and the
+  /// server answers a device only so often, so an answer already on its
+  /// way must not be thrown away.
   ///
-  /// The check stops when the later session has a different target —
-  /// the answer is to a question nobody is asking any more — or has not
-  /// started its update flow: it is still deciding whether updates are
-  /// allowed for this install, or has decided they are not. Whether
+  /// The check stops when the later session has a different target:
+  /// the answer is to a question nobody is asking any more. Whether
   /// that session has itself ended since makes no difference: it was
   /// the last word on what this app wants.
+  ///
+  /// Whether updates are allowed for this install at all is a separate
+  /// question, put at the same points (see
+  /// [_storeOptOutKeepsUpdatesOff]).
   static bool _isSuperseded(int entryEpoch, _UpdateTarget target) {
     final latest = _latestSession;
     if (latest == null || latest.epoch <= entryEpoch) return false;
-    return !latest.flowStarted || latest.target != target;
+    return latest.target != target;
   }
 
   /// Tells whoever is listening that an install awaits its restart.
@@ -814,12 +883,22 @@ abstract final class CodePush {
   /// the new session when the two share server, app, release version
   /// and channel — and an install is then announced to the NEW
   /// session's `onUpdateReady`, never to the [onUpdateReady] passed
-  /// here. With a different configuration, or when the new session has
-  /// not started checking — it is still deciding whether updates are
-  /// allowed for this install, or has decided they are not — the check
-  /// stops at its next network step and returns `false` with
+  /// here. With a different configuration the check stops at its next
+  /// network step and returns `false` with
   /// `'Check superseded by a newer init'`. After a bare [dispose] it
   /// runs to completion and calls no callback.
+  ///
+  /// No check is made on a Play Store install once the app has set
+  /// `disableOnPlayStoreInstalls` — in its most recent [init] or
+  /// [CodePushOverlay], whether or not that session is still running.
+  /// The call sends nothing, returns `false` and leaves [status]
+  /// starting with `'OTA off (store-installed build)'`. A check that was
+  /// already under way when such a session started stops at its next
+  /// step, and a patch it was already installing is removed again.
+  /// While the device is still being asked where the app was installed
+  /// from, the check waits for the answer rather than go out. An app
+  /// that has started no session in this run has not set the option,
+  /// and its checks are not held back.
   ///
   /// When the server answers that this device checked too recently, or
   /// the request is refused with a 429, the result is `false` with a
@@ -928,6 +1007,13 @@ abstract final class CodePush {
     // True while this check is fetching the patch it was offered.
     var fetching = false;
     try {
+      // The store-install opt-out comes before anything else: on an
+      // install it keeps updates off for, a check does no work at all —
+      // nothing is read, nothing is written, nothing is sent.
+      if (_storeOptOutDeclared && await _storeOptOutKeepsUpdatesOff()) {
+        _leaveStoppedStatus(keptOffByStoreOptOut: true);
+        return false;
+      }
       print('[CP] checkAndInstall start');
       status.value = 'Checking server...';
       // The offer is the trust root — it vends both the patch URL and
@@ -967,9 +1053,12 @@ abstract final class CodePush {
       // together — the baseline hash alone can take seconds on a first
       // launch. A question nobody is asking any more is not sent: the
       // server answers a device only so often, and this request would
-      // take the turn of the check that replaces it.
-      if (_isSuperseded(entryEpoch, target)) {
-        status.value = 'Check superseded by a newer init';
+      // take the turn of the check that replaces it. Nor is one sent
+      // when that session leaves updates to the store on this install.
+      final keptOffBeforeAsking =
+          _storeOptOutDeclared && await _storeOptOutKeepsUpdatesOff();
+      if (keptOffBeforeAsking || _isSuperseded(entryEpoch, target)) {
+        _leaveStoppedStatus(keptOffByStoreOptOut: keptOffBeforeAsking);
         return false;
       }
       final r = await _httpGet(url, onConnected: () => asked = true);
@@ -981,15 +1070,18 @@ abstract final class CodePush {
       // A session may have started during the offer round trip. A check
       // must not go on to download and install for a configuration the
       // app has moved away from (#30) — but one that asks what the new
-      // session asks carries on; [_isSuperseded] draws the line.
-      // Checked before the request (above) and at the two network
+      // session asks carries on; [_isSuperseded] draws the line. Nor
+      // for an install the new session leaves to the store. Both are
+      // checked before the request (above) and at the two network
       // chokepoints after it, which bound every irreversible side
       // effect in this method.
-      if (_isSuperseded(entryEpoch, target)) {
+      final keptOffOnAnswer =
+          _storeOptOutDeclared && await _storeOptOutKeepsUpdatesOff();
+      if (keptOffOnAnswer || _isSuperseded(entryEpoch, target)) {
         // Dropped unread. If it was the answer to the question, the
         // device's turn went with it.
         if (reply == _Reply.answer) _reopen();
-        status.value = 'Check superseded by a newer init';
+        _leaveStoppedStatus(keptOffByStoreOptOut: keptOffOnAnswer);
         return false;
       }
       if (r.rateLimited) {
@@ -1245,10 +1337,13 @@ abstract final class CodePush {
       fetching = true;
       final dlR = await _httpGetBytes(patchUrl);
       // Second chokepoint, same rule as after the offer: a download for
-      // a configuration the app has moved away from is dropped; one the
+      // a configuration the app has moved away from is dropped, and so
+      // is one for an install that is now left to the store; one the
       // new session would have fetched itself is kept.
-      if (_isSuperseded(entryEpoch, target)) {
-        status.value = 'Check superseded by a newer init';
+      final keptOffOnDownload =
+          _storeOptOutDeclared && await _storeOptOutKeepsUpdatesOff();
+      if (keptOffOnDownload || _isSuperseded(entryEpoch, target)) {
+        _leaveStoppedStatus(keptOffByStoreOptOut: keptOffOnDownload);
         return false;
       }
       if (dlR.statusCode != 200) {
@@ -1421,6 +1516,22 @@ abstract final class CodePush {
       } else {
         // Android/desktop: install via engine, restart required.
         await installPatch(patchBytes);
+        // An install cannot be stopped once it is under way. If a
+        // session that leaves updates to the store on this install
+        // started in the meantime, the patch is in place all the same,
+        // and the next launch would run it: take it out again.
+        if (_storeOptOutDeclared && await _storeOptOutKeepsUpdatesOff()) {
+          try {
+            await rollback();
+          } catch (_) {
+            // Already gone: that session's own removal got to it.
+          }
+          // What the server's answer led to is gone with it: the app
+          // has not seen that answer through, so nothing is settled.
+          _reopen();
+          status.value = _statusStoreInstallOffPatchRemoved;
+          return false;
+        }
         // Record this patch's server identity in a file the engine's
         // rollback does NOT delete. If the patch crash-loops, the engine
         // rolls it back pre-main and deletes patch_info.json before any
@@ -2064,8 +2175,8 @@ abstract final class CodePush {
 
   /// Test-only: clears what a run of the app remembers from one update
   /// check to the next — the baseline hash and the other cached lookups,
-  /// and which configuration the server last answered — so each test
-  /// starts as a fresh run.
+  /// which configuration the server last answered, and the last session
+  /// to start — so each test starts as a fresh run.
   @visibleForTesting
   static void debugResetBaselineHashCache() {
     _cachedBaselineHash = null;
@@ -2076,6 +2187,7 @@ abstract final class CodePush {
     _cachedDeviceHash = null;
     _cachedPatchDir = null;
     _settledTarget = null;
+    _latestSession = null;
   }
 
   /// Test-only wrappers for the rolled-back-patch quarantine helpers.
@@ -2136,10 +2248,14 @@ abstract final class CodePush {
   ///
   /// Backs [init]'s `disableOnPlayStoreInstalls`: developers who want
   /// store-only updates for Play-installed builds set that flag, and
-  /// this check decides whether it applies to the running install.
+  /// this check decides whether it applies to the running install —
+  /// for the session [init] starts and for every update check after it.
   /// Only meaningful on Android; false elsewhere and on any failure
   /// (a build without the plugin — debug, sideload — is not a store
   /// install, so failing open keeps OTA available where it is allowed).
+  /// An answer is remembered for the rest of the app run; a failure is
+  /// not, so the next caller asks again. The platform side is given two
+  /// seconds to answer.
   @visibleForTesting
   static Future<bool> isPlayStoreInstall() async {
     final cached = _cachedIsPlayInstall;
@@ -3138,6 +3254,11 @@ class CodePushConfig {
   /// those installs only ever change through store updates. Off-store
   /// installs (sideload, other stores, MDM) are unaffected. Off by
   /// default.
+  ///
+  /// It covers every update check — the overlay's own, and any
+  /// [CodePush.checkAndInstall] the app makes — for as long as this is
+  /// the most recent configuration the SDK was started with (see
+  /// [CodePush.init]).
   final bool disableOnPlayStoreInstalls;
 }
 
@@ -3397,7 +3518,13 @@ class _CodePushOverlayState extends State<CodePushOverlay>
     // banner appears no matter who ran the install and no matter what
     // the status happens to read — and _markUpdateReady's episode rule
     // keeps a dismissal standing until a LATER install.
-    if (CodePush.isRestartPending && !_updateReady) {
+    //
+    // Not on an install whose updates are left to the store: whatever
+    // was installed there is being removed, so no restart is asked for,
+    // and a banner that is up comes down.
+    if (CodePush._storeOptOutInEffect) {
+      if (_updateReady) setState(() => _updateReady = false);
+    } else if (CodePush.isRestartPending && !_updateReady) {
       _markUpdateReady();
     }
   }
@@ -3629,6 +3756,7 @@ class _UpdateSession {
   _UpdateSession({
     required this.epoch,
     required this.target,
+    required this.disableOnPlayStoreInstalls,
     required this.onUpdateReady,
   });
 
@@ -3638,13 +3766,19 @@ class _UpdateSession {
 
   final _UpdateTarget target;
 
+  /// Whether this session leaves updates to the store on store
+  /// installs. It stays the app's word on that after the session has
+  /// ended, until the next [CodePush.init] (see
+  /// [CodePush._storeOptOutDeclared]).
+  final bool disableOnPlayStoreInstalls;
+
   /// Who hears that an install awaits its restart, if anyone. Cleared
   /// when the session is disposed.
   VoidCallback? onUpdateReady;
 
   /// Set once the session's update flow is running. False while the
-  /// store-install gate is still deciding, and for good when the gate
-  /// keeps updates off for this install.
+  /// session is still finding out whether this is a store install it
+  /// leaves to the store, and for good when it is one.
   bool flowStarted = false;
 }
 

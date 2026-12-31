@@ -417,15 +417,16 @@ void main() {
 
     testWidgets(
         'nor does one dropped with a check about the session\'s own '
-        'configuration', (tester) async {
+        'configuration, on an install a newer session leaves to the store',
+        (tester) async {
       model.patch = null;
       initInMain();
       await settle(tester);
       expect(model.outcomes, <String>['no_patch']);
 
       // Three minutes later a check by hand is on the wire when the
-      // overlay mounts with updates left to the store on store installs,
-      // and the installer lookup takes its time.
+      // overlay mounts with updates left to the store on store installs
+      // — and this is one, as the device says once it has been asked.
       await advance(tester, const Duration(minutes: 3));
       model.holdUpdates = Completer<void>();
       await checkByHand(tester);
@@ -436,13 +437,15 @@ void main() {
 
       model.holdUpdates!.complete();
       await settle(tester);
+      installer.complete('com.android.vending');
+      await settle(tester);
       expect(model.outcomes, <String>['no_patch', 'rate_limited']);
-      expect(CodePush.status.value, 'Check superseded by a newer init');
+      expect(CodePush.status.value, startsWith('OTA off'));
 
-      // Not a store install: the overlay's first check is told to wait
-      // too. What was dropped was no answer, and the one the session
-      // before it got is three minutes old.
-      installer.complete('adb');
+      // The app starts over without the option, and its first check is
+      // told to wait too. What was dropped was no answer, and the one
+      // the first session got is three minutes old.
+      initInMain();
       await settle(tester);
       expect(
         model.outcomes,
@@ -452,6 +455,7 @@ void main() {
 
       await advance(tester, const Duration(minutes: 30));
       expect(model.updateRequests, hasLength(3));
+      CodePush.dispose();
     });
 
     testWidgets(
@@ -643,15 +647,13 @@ void main() {
       expect(find.text(banner), findsOneWidget);
     });
 
-    // A check is dropped when a session that has yet to decide whether
-    // updates are allowed for this install takes over. What it had from
-    // the server is dropped with it — on the wire still, or already being
-    // downloaded.
+    // A check is dropped when a session that leaves updates to the store
+    // takes over on a store install. What it had from the server is
+    // dropped with it — on the wire still, or already being downloaded.
     for (final downloading in <bool>[false, true]) {
       testWidgets(
           'it was dropped ${downloading ? 'mid-download' : 'as it arrived'} '
-          'for a session still deciding whether updates are allowed',
-          (tester) async {
+          'on an install a newer session leaves to the store', (tester) async {
         // The session gets its answer: nothing published.
         model.patch = null;
         initInMain();
@@ -673,7 +675,8 @@ void main() {
         expect(model.patchRequests, downloading ? 1 : 0);
 
         // The overlay mounts with updates left to the store on store
-        // installs, and the installer lookup takes its time.
+        // installs — and this is one, as the device says once it has
+        // been asked.
         final installer = Completer<String?>();
         answerInstallerLookup(installer.future);
         await tester.pumpWidget(host(overlay(config: storeOnlyConfig)));
@@ -681,13 +684,15 @@ void main() {
 
         hold.complete();
         await settle(tester);
-        expect(CodePush.status.value, 'Check superseded by a newer init');
+        installer.complete('com.android.vending');
+        await settle(tester);
+        expect(CodePush.status.value, startsWith('OTA off'));
         expect(engine.installs, 0);
 
-        // Not a store install: updates are on, and the overlay's first
-        // check is told to wait. The answer the device's turn went to
-        // was dropped, so the wait is worth sitting out.
-        installer.complete('adb');
+        // The app starts over without the option, and its first check is
+        // told to wait. The answer the device's turn went to was
+        // dropped, so the wait is worth sitting out.
+        initInMain();
         await settle(tester);
         expect(model.outcomes, <String>['no_patch', 'offer', 'rate_limited']);
         expect(CodePush.status.value, 'Rate limited — retrying in 600s');
@@ -699,6 +704,7 @@ void main() {
           'downloads=${downloading ? 2 : 1} installs=1',
         );
         expect(find.text(banner), findsOneWidget);
+        CodePush.dispose();
       });
     }
   });
