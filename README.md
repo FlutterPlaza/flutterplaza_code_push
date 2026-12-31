@@ -166,10 +166,11 @@ Play Store, and is affected.
 device, and until the device has answered, updates are off for that build too:
 nothing is checked, downloaded, installed or sent, and `CodePush.status`
 starts with `OTA off (install source unknown)`. A patch that is already
-installed stays where it is in the meantime. The answer normally comes at
-once. On a device that answers late, updates start late. On a device that
-never answers, a build that was *not* installed from the Play Store gets no
-updates at all for as long as the setting is on.
+installed stays where it is in the meantime, and the app keeps running it --
+on a Play Store install too, until the device has answered. The answer
+normally comes at once. On a device that answers late, updates start late. On
+a device that never answers, a build that was *not* installed from the Play
+Store gets no updates at all for as long as the setting is on.
 
 - Once `CodePush.init` or a `CodePushOverlay` has been given
   `disableOnPlayStoreInstalls: true`, the setting holds until the app is
@@ -191,11 +192,24 @@ updates at all for as long as the setting is on.
   example -- has answered: that is not the Play Store. An answer that arrives
   after the two seconds counts from the moment it arrives. If it is "the Play
   Store", an installed patch is removed and nothing is checked from then on.
-  If it is anything else, the update check that was held back is made then.
-- A patch that was removed -- by this setting, or by crash protection on an
-  earlier launch -- is not reported to the update server while the setting
-  keeps updates off. The device keeps a note of the removal, and it is
-  reported in a later run of the app in which updates are on, if there is one.
+  If it is anything else, updates are on from then. A session that is running
+  -- a `CodePushOverlay` that is mounted, or a `CodePush.init` that
+  `CodePush.dispose()` has not ended -- makes the update check that was held
+  back; with no session running, the next check you make goes out.
+- When crash protection has removed a patch, the next launch normally reports
+  that to the update server. Once the device has said that the app was
+  installed from the Play Store, it is not reported -- not in that run of the
+  app and not later, by this version of the app or another: the SDK drops its
+  record of the removal. While the device has not said where the app was
+  installed from, the report is held back. It is sent once the device says
+  that this is not a Play Store install -- by the running session when the
+  answer arrives late, otherwise at a later launch -- or by a version of the
+  app that no longer has the setting. A patch that the setting itself removes
+  is not reported at all.
+- The deprecated `CodePush.checkForUpdate`,
+  `CodePush.checkForUpdatePeriodically` and `CodePush.downloadAndApply` are
+  not held back by the setting: on current engines they contact nothing (see
+  [Deprecated calls](#deprecated-calls)).
 
 ### `CodePush.dispose()`
 

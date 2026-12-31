@@ -275,22 +275,86 @@ abstract final class CodePush {
     return true;
   }
 
+  /// The removal [_removePatchKeptOff] is making, while it makes one.
+  static Future<void>? _keptOffRemoval;
+
   /// Takes the patch off an install the opt-out keeps updates off for —
   /// one installed on an earlier launch, or in this one — and says so
   /// in [status]. With nothing to remove, [status] is not touched.
-  static Future<void> _removePatchKeptOff() async {
+  ///
+  /// The engine leaves a marker for every patch it takes off, and the
+  /// next start of the update flow reports what it finds there (see
+  /// [_reportPendingNativeRollback]). This removal is the app's own
+  /// choice, not a patch that failed: nothing is reported for it, and
+  /// no patch is marked as rolled back for it.
+  ///
+  /// On an install from the store no marker stays at all, whoever left
+  /// it: nothing is reported from there, in this run of the app or in a
+  /// later one. While the device has not said where the app was
+  /// installed from, a marker that was there before this removal is put
+  /// back, so that its report is still made if this turns out not to be
+  /// a store install.
+  static Future<void> _removePatchKeptOff() {
     // On a store install this is the look for a patch that later
     // callers need not repeat (see [_storeOptOutRemovalMade]).
     if (_fromPlayStore == true) _storeOptOutRemovalMade = true;
+    late final Future<void> removal;
+    removal = _keptOffRemoval = _removeKeptOffPatch().whenComplete(() {
+      if (identical(_keptOffRemoval, removal)) _keptOffRemoval = null;
+    });
+    return removal;
+  }
+
+  /// One removal by [_removePatchKeptOff].
+  static Future<void> _removeKeptOffPatch() async {
+    final patchDir = await _getPatchDir();
+    final marker =
+        patchDir == null ? null : File('$patchDir/rollback_info.json');
+    // The marker of an earlier removal whose report is still to be
+    // made. The engine writes over its marker when it takes a patch
+    // off, so that one is kept here — tied first to the patch on
+    // record, which is the one it is about (see
+    // [_quarantineFromBreadcrumb]).
+    String? held;
+    if (patchDir != null) {
+      try {
+        _quarantineFromBreadcrumb(patchDir);
+        if (marker!.existsSync()) held = marker.readAsStringSync();
+        // Nothing is to be marked for the patch this removal takes off,
+        // so the record of what was installed goes with it.
+        final installed = File('$patchDir/installed_patch_identity.json');
+        if (installed.existsSync()) installed.deleteSync();
+      } catch (_) {
+        // Best-effort: what cannot be read or deleted stays as it is.
+      }
+    }
+    var removed = false;
     try {
       // rollback() removes the patch wherever the platform keeps it —
       // and with it the restart an install was waiting for — and
       // throws when there is nothing to remove: the common, healthy
       // case, swallowed below.
       await rollback();
+      removed = true;
       status.value = '$_keptOffStatus — patch removed';
     } catch (_) {
       // Nothing to remove.
+    }
+    if (marker == null) return;
+    try {
+      if (_fromPlayStore == true) {
+        if (marker.existsSync()) marker.deleteSync();
+      } else if (removed && marker.existsSync()) {
+        // What the engine left for this removal goes, and what was
+        // there before it is back.
+        if (held == null) {
+          marker.deleteSync();
+        } else {
+          marker.writeAsStringSync(held);
+        }
+      }
+    } catch (_) {
+      // Best-effort, as above.
     }
   }
 
@@ -560,17 +624,22 @@ abstract final class CodePush {
   /// returns from the background, not by a [checkAndInstall] call of
   /// your own — so no patch is downloaded or installed, [installPatch]
   /// refuses the patch it is given, a patch installed earlier is
-  /// removed, and nothing is sent to the update server. [status] starts
-  /// with `'OTA off (store-installed build)'`.
+  /// removed, and nothing is sent to the update server: a patch that
+  /// crash protection removed on an earlier launch is not reported from
+  /// such a build either. [status] starts with
+  /// `'OTA off (store-installed build)'`.
   ///
   /// Builds installed any other way keep their updates, once the device
   /// has said so. The SDK asks the device where the app was installed
   /// from, and until it answers updates stay off: nothing is checked,
   /// installed or sent, and when a check comes due [status] starts with
   /// `'OTA off (install source unknown)'`. A patch installed earlier is
-  /// left in place meanwhile. The answer normally comes at once; a
-  /// build whose device never answers gets no updates for as long as
-  /// the option is set.
+  /// left in place meanwhile, and keeps running — on a Play Store
+  /// install too, until the device has answered. The report of a patch
+  /// that crash protection removed is held back, and is sent once the
+  /// device says that this is not a Play Store install. The answer
+  /// normally comes at once; a build whose device never answers gets no
+  /// updates for as long as the option is set.
   ///
   /// Once set, the option holds until the app is restarted: a later
   /// [init] or [CodePushOverlay] that leaves it out does not turn
@@ -1789,6 +1858,11 @@ abstract final class CodePush {
         // _reportPendingNativeRollback when the breadcrumb appears.
         final patchDir = await _getPatchDir();
         if (patchDir != null) {
+          // A rollback the engine has left its marker for, and that
+          // nothing has looked at yet, is about the patch on record
+          // now — not about this one. It is tied to that patch before
+          // this install takes its place on record.
+          _quarantineFromBreadcrumb(patchDir);
           _recordInstalledIdentity(
             patchDir: patchDir,
             patchId: patchId,
@@ -2006,14 +2080,23 @@ abstract final class CodePush {
   /// device is offline, we retry on the next launch.
   ///
   /// Nothing is sent from an install the store-install opt-out holds
-  /// back (see [_storeOptOutHoldsBack]). The marker stays where it is,
-  /// so the report is made by a later run of the app in which updates
-  /// are on.
+  /// back (see [_storeOptOutHoldsBack]). While the device has not said
+  /// where the app was installed from, the marker stays where it is:
+  /// the report is made when the device says that this is not a store
+  /// install — by the session that held it back (see
+  /// [_installSourceKnown]), or by a later run of the app. On a store
+  /// install the marker is deleted instead (see [_removePatchKeptOff]),
+  /// and the report is never made.
   static Future<void> _reportPendingNativeRollback({
     required String serverUrl,
     required String appId,
   }) async {
     try {
+      // A removal the store-install opt-out is making leaves the marker
+      // as it found it. Until it has, the marker is not this report's
+      // to read: the engine may still write over it.
+      final removal = _keptOffRemoval;
+      if (removal != null) await removal;
       final patchDir = await _getPatchDir();
       if (patchDir == null) return;
       final marker = File('$patchDir/rollback_info.json');
@@ -2359,6 +2442,12 @@ abstract final class CodePush {
   /// the breadcrumb is flagged `quarantined` after the first promotion.
   /// Synchronous, best-effort, idempotent — safe to call more than once.
   ///
+  /// The breadcrumb does not say which patch it is about: that is the
+  /// patch on record when the engine wrote it. So this is called before
+  /// anything replaces that record or takes it away: when the update
+  /// flow starts, before an install is recorded, and before the
+  /// store-install opt-out removes a patch — whichever comes first.
+  ///
   /// Cross-component assumption: the native engine (`Updater::Rollback`)
   /// **replaces** `rollback_info.json` wholesale on each rollback, so a
   /// new bad patch always arrives as a fresh, unflagged breadcrumb. If a
@@ -2614,8 +2703,9 @@ abstract final class CodePush {
   /// is for what callers that had stopped waiting left undone.
   ///
   /// The Play Store: updates are off for this install. [status] says
-  /// so, and a patch that is on the device — left alone while the
-  /// answer was open — is removed.
+  /// so, a patch that is on the device — left alone while the answer
+  /// was open — is removed, and a report that was held back is dropped
+  /// for good (see [_removePatchKeptOff]).
   ///
   /// Anywhere else: updates are on. The running session sends the
   /// report it held back and makes the check that was stopped.
@@ -3808,23 +3898,32 @@ class CodePushConfig {
   /// Keep OTA updates off for builds installed from the Play Store, so
   /// those installs only ever change through store updates: nothing is
   /// checked, downloaded or installed on them, and nothing is sent to
-  /// the update server. Installs from anywhere else (another store, an
-  /// APK installed directly or pushed by a device-management tool) keep
-  /// their updates. Off by default.
+  /// the update server — a patch that crash protection removed on an
+  /// earlier launch is not reported from them either. Installs from
+  /// anywhere else (another store, an APK installed directly or pushed
+  /// by a device-management tool) keep their updates. Off by default.
   ///
   /// What it costs: the SDK has to ask the device where the app was
   /// installed from, and until the device answers, updates are off for
-  /// that build too. The answer normally comes at once. On a device
-  /// that answers late, updates start late. On a device that never
-  /// answers, a build that was not installed from the Play Store gets
-  /// no updates at all for as long as the option is set.
+  /// that build too. A patch that is already installed keeps running
+  /// meanwhile — on a Play Store install too, until the device has
+  /// answered — and the report of a patch that crash protection removed
+  /// is held back: it is sent once the device says that this is not a
+  /// Play Store install, by the running session when that answer
+  /// arrives late. The answer normally comes at once. On a device that
+  /// answers late, updates start late. On a device that never answers,
+  /// a build that was not installed from the Play Store gets no updates
+  /// at all for as long as the option is set.
   ///
   /// It covers every update check — the overlay's own, and any
   /// [CodePush.checkAndInstall] the app makes — and
   /// [CodePush.installPatch], and once set it holds until the app is
   /// restarted, whatever a later configuration says (see
   /// [CodePush.init]). [CodePushOverlay] hands it over when it is
-  /// mounted.
+  /// mounted. The deprecated `CodePush.checkForUpdate`,
+  /// `CodePush.checkForUpdatePeriodically` and
+  /// `CodePush.downloadAndApply` are not held back by it: on current
+  /// engines they contact nothing.
   final bool disableOnPlayStoreInstalls;
 }
 

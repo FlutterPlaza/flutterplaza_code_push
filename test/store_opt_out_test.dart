@@ -241,6 +241,50 @@ void main() {
           post.body['kind'] == 'auto_rollback')
       .toList();
 
+  /// The patch the client has marked as rolled back, which it does not take
+  /// again for as long as the server offers it.
+  File rolledBackMark() => File('${patchDir.path}/rolled_back_patch');
+
+  /// The patch the client has on record as the one it installed.
+  File installedRecord() =>
+      File('${patchDir.path}/installed_patch_identity.json');
+
+  /// A patch from an earlier launch is on record as installed.
+  void leaveInstalledRecord() => installedRecord()
+      .writeAsStringSync('{"patch_id":"patch-0","patch_hash":"h0"}');
+
+  /// An engine that leaves its record whenever it takes a patch off, also
+  /// when it was the client that asked. What it writes there is its own
+  /// business: the client passes a record on as it finds it.
+  void engineRecordsEveryRemoval() {
+    binding.defaultBinaryMessenger.setMockMethodCallHandler(engineChannel,
+        (MethodCall call) async {
+      if (call.method != 'CodePush.rollback') return engine.handle(call);
+      final installed = patchFile().existsSync();
+      final answer = await engine.handle(call);
+      if (installed) {
+        rollbackRecord().writeAsStringSync(
+          '{"reason":"removed","patch_version":"1.0.0+2",'
+          '"rolled_back_at":1767139999}',
+        );
+      }
+      return answer;
+    });
+  }
+
+  /// The app is closed and started again: what a run of the app remembers
+  /// is gone, and what is on the device stays.
+  Future<void> startAgain(WidgetTester tester) async {
+    await tester.pumpWidget(const SizedBox());
+    CodePush.dispose();
+    await settle(tester);
+    CodePush.debugResetBaselineHashCache();
+    CodePush.debugResetCrashProtectionLatch();
+    CodePush.debugSetInstallPendingRestart(false);
+    CodePush.lastConfig = null;
+    CodePush.status.value = 'init';
+  }
+
   /// Parks the engine's answer to [method] until the returned completer
   /// completes. With [thenFails] the engine then fails that call, and the
   /// calls named in [alsoFailing] fail at once; every other call is
@@ -389,7 +433,8 @@ void main() {
     testWidgets(
         'nothing is sent about a patch that was taken off the device '
         'either: not when a session starts, not when the next one does, '
-        'and not by a check that is not made', (tester) async {
+        'and not by a check that is not made. The record of it does not '
+        'stay on the device', (tester) async {
       onAndroid(installer: () => playStore);
       leaveRollbackRecord();
 
@@ -410,8 +455,70 @@ void main() {
 
       expect(model.posts, isEmpty);
       expect(summary(), nothingSent);
-      expect(rollbackRecord().existsSync(), isTrue,
-          reason: 'kept for a run of the app in which updates are on');
+      expect(rollbackRecord().existsSync(), isFalse,
+          reason: 'nothing is left for a later run of the app to report');
+    });
+
+    testWidgets(
+        'a later version of the app that has dropped the option does not '
+        'report it either, and a patch that version installs — here by a '
+        'check made before the session starts — is not marked as the one '
+        'that was taken off', (tester) async {
+      model.limitPerDevice = false;
+      onAndroid(installer: () => playStore);
+      leaveRollbackRecord();
+
+      // This version of the app sets the option. Two launches.
+      for (var launch = 0; launch < 2; launch++) {
+        await tester.pumpWidget(host(overlay(config: storeOnlyConfig)));
+        await settle(tester);
+        await advance(tester, config.checkInterval);
+        await startAgain(tester);
+      }
+      expect(summary(), nothingSent);
+      expect(model.posts, isEmpty);
+
+      // The next version has dropped it. The app checks by hand, and
+      // then starts the SDK.
+      await checkByHand(tester);
+      expect(handResults, <bool>[true]);
+      initInMain();
+      await settle(tester);
+      await advance(tester, config.checkInterval);
+
+      expect(model.posts, isEmpty);
+      expect(rolledBackMark().existsSync(), isFalse);
+      expect(installedRecord().readAsStringSync(), contains('"patch-1"'));
+      expect(patchFile().existsSync(), isTrue);
+      expect(CodePush.status.value, 'Patch already installed');
+      CodePush.dispose();
+    });
+
+    testWidgets(
+        'a patch the option takes off is not reported either: not by this '
+        'version of the app, and not by a later one that has dropped the '
+        'option', (tester) async {
+      engineRecordsEveryRemoval();
+      onAndroid(installer: () => playStore);
+      patchFile().writeAsStringSync('installed-on-an-earlier-launch');
+      leaveInstalledRecord();
+
+      await tester.pumpWidget(host(overlay(config: storeOnlyConfig)));
+      await settle(tester);
+      expect(patchFile().existsSync(), isFalse);
+      expect(CodePush.status.value, offPatchRemoved);
+      expect(rollbackRecord().existsSync(), isFalse);
+      await advance(tester, config.checkInterval);
+      await startAgain(tester);
+
+      model.patch = null;
+      await tester.pumpWidget(host(overlay(config: config)));
+      await settle(tester);
+      await advance(tester, const Duration(minutes: 1));
+
+      expect(model.updateRequests, hasLength(1));
+      expect(model.posts, isEmpty);
+      expect(rolledBackMark().existsSync(), isFalse);
     });
 
     testWidgets(
@@ -632,6 +739,35 @@ void main() {
       expect(rollbackReports(), hasLength(1));
       expect(rollbackRecord().existsSync(), isFalse,
           reason: 'reported, so not reported again');
+    });
+
+    testWidgets(
+        'without the option: the report of a patch that was taken off on an '
+        'earlier launch marks that patch, and not one that a check made '
+        'before the session started has installed since', (tester) async {
+      model.limitPerDevice = false;
+      leaveRollbackRecord();
+      leaveInstalledRecord();
+
+      await checkByHand(tester);
+      expect(handResults, <bool>[true]);
+      expect(rolledBackMark().readAsStringSync(), contains('"patch-0"'));
+      expect(installedRecord().readAsStringSync(), contains('"patch-1"'));
+
+      initInMain();
+      await settle(tester);
+      expect(
+        rollbackReports().map((post) => post.body['patch_version']),
+        <String>['1.0.0+1'],
+      );
+      expect(rollbackRecord().existsSync(), isFalse);
+      expect(installedRecord().readAsStringSync(), contains('"patch-1"'));
+
+      await advance(tester, config.checkInterval);
+      expect(rollbackReports(), hasLength(1));
+      expect(CodePush.status.value, 'Patch already installed');
+      expect(patchFile().existsSync(), isTrue);
+      CodePush.dispose();
     });
 
     testWidgets(
@@ -1313,13 +1449,52 @@ void main() {
         await advance(tester, const Duration(minutes: 1));
         if (store) {
           expect(model.posts, isEmpty);
-          expect(rollbackRecord().existsSync(), isTrue);
+          expect(rollbackRecord().existsSync(), isFalse,
+              reason: 'nothing is left for a later run of the app to report');
         } else {
           expect(rollbackReports(), hasLength(1));
           expect(rollbackRecord().existsSync(), isFalse);
         }
       });
     }
+
+    testWidgets(
+        'the report that is made when the answer is "another store" is '
+        'about the patch that was taken off, and no other: a patch '
+        'installed since — here by a check made before the option was set '
+        '— is not marked for it', (tester) async {
+      model.limitPerDevice = false;
+      onAndroid(installer: after(const Duration(seconds: 30), anotherStore));
+      leaveRollbackRecord();
+      leaveInstalledRecord();
+
+      // Made before the app started the SDK: nothing held it back.
+      await checkByHand(tester);
+      expect(handResults, <bool>[true]);
+
+      initInMain(storeOnly: true);
+      await settle(tester);
+      await advance(tester, const Duration(seconds: 29));
+      expect(model.posts, isEmpty);
+      expect(rolledBackMark().readAsStringSync(), contains('"patch-0"'));
+      expect(installedRecord().readAsStringSync(), contains('"patch-1"'));
+
+      await advance(tester, const Duration(seconds: 2));
+      await advance(tester, const Duration(minutes: 1));
+      expect(
+        rollbackReports().map(
+            (post) => '${post.body['reason']} ${post.body['patch_version']} '
+                '${post.body['boot_count']}'),
+        <String>['boot_loop 1.0.0+1 3'],
+      );
+      expect(rollbackRecord().existsSync(), isFalse);
+      expect(installedRecord().readAsStringSync(), contains('"patch-1"'));
+      expect(rolledBackMark().existsSync(), isFalse,
+          reason: 'the server offers another patch than the one marked');
+      expect(patchFile().existsSync(), isTrue);
+      expect(CodePush.status.value, 'Patch already installed');
+      CodePush.dispose();
+    });
 
     testWidgets(
         'a lookup that fails after its caller has stopped waiting changes '
@@ -2008,6 +2183,195 @@ void main() {
         expect(ready, 0, reason: 'the session it was for has been replaced');
       });
     }
+
+    testWidgets(
+        'taking that patch out again is reported to nobody, and nothing is '
+        'marked for it: when the device says "another store" the patch is '
+        'installed again', (tester) async {
+      engineRecordsEveryRemoval();
+      onAndroid(installer: after(const Duration(seconds: 30), anotherStore));
+      patchFile().writeAsStringSync('installed-on-an-earlier-launch');
+      leaveInstalledRecord();
+      engine.holdInstall = Completer<void>();
+
+      initInMain();
+      await settle(tester);
+      expect(engine.installsStarted, 1);
+
+      await tester.pumpWidget(host(overlay(config: storeOnlyConfig)));
+      await settle(tester);
+      engine.holdInstall!.complete();
+      await settle(tester);
+      await advance(tester, const Duration(milliseconds: 2100));
+      expect(patchFile().existsSync(), isFalse);
+      expect(CodePush.status.value, unknownPatchRemoved);
+      expect(rollbackRecord().existsSync(), isFalse,
+          reason: 'this removal is the option\'s own');
+      expect(installedRecord().existsSync(), isFalse,
+          reason: 'the patch on record went with it');
+
+      // The answer comes in at 30 s; the server says when to come back.
+      await advance(tester, const Duration(seconds: 28));
+      await advance(tester, const Duration(seconds: 570));
+      expect(
+        summary(),
+        'updates=3 outcomes=[offer, rate_limited, offer] '
+        'downloads=2 installs=2',
+      );
+      expect(model.posts, isEmpty);
+      expect(rolledBackMark().existsSync(), isFalse);
+      expect(patchFile().existsSync(), isTrue);
+      expect(installedRecord().readAsStringSync(), contains('"patch-1"'));
+      expect(find.text(banner), findsOneWidget);
+    });
+
+    testWidgets(
+        'a patch that was taken off on an earlier launch is still reported '
+        'after that — once, when the device has said "another store" and '
+        'the engine is done taking the other patch out', (tester) async {
+      model.limitPerDevice = false;
+      engineRecordsEveryRemoval();
+      onAndroid(installer: after(const Duration(seconds: 5), anotherStore));
+      leaveRollbackRecord();
+      engine.holdInstall = Completer<void>();
+
+      // Made before the app started the SDK: nothing held it back.
+      await checkByHand(tester);
+      expect(engine.installsStarted, 1);
+      // Nothing more is on offer after this patch.
+      model.patch = null;
+
+      initInMain(storeOnly: true);
+      await settle(tester);
+      engine.holdRollback = Completer<void>();
+      engine.holdInstall!.complete();
+      await settle(tester);
+      await advance(tester, const Duration(milliseconds: 2100));
+      final removalsInTheEngine = engine.rollbacks;
+
+      // The device answers while the removal is inside the engine.
+      await advance(tester, const Duration(seconds: 3));
+      final sentMeanwhile = model.posts.length;
+
+      engine.holdRollback!.complete();
+      await settle(tester);
+      await advance(tester, const Duration(minutes: 1));
+      expect(removalsInTheEngine, 1);
+      expect(sentMeanwhile, 0,
+          reason: 'the engine may still write over the record');
+      expect(handResults, <bool>[false]);
+      expect(patchFile().existsSync(), isFalse);
+      expect(
+        rollbackReports().map((post) => post.body['reason']),
+        <String>['boot_loop'],
+      );
+      expect(rollbackRecord().existsSync(), isFalse);
+
+      // …and not again on the next launch.
+      await startAgain(tester);
+      onAndroid(installer: () => anotherStore);
+      initInMain(storeOnly: true);
+      await settle(tester);
+      await advance(tester, const Duration(minutes: 1));
+      expect(rollbackReports(), hasLength(1));
+      CodePush.dispose();
+    });
+
+    testWidgets(
+        'and when the device then says "the Play Store", the record of the '
+        'patch that was taken off on an earlier launch goes with the rest: '
+        'nothing is reported', (tester) async {
+      engineRecordsEveryRemoval();
+      onAndroid(installer: after(const Duration(seconds: 30), playStore));
+      leaveRollbackRecord();
+      engine.holdInstall = Completer<void>();
+
+      // Made before the app started the SDK: nothing held it back.
+      await checkByHand(tester);
+      expect(engine.installsStarted, 1);
+
+      initInMain(storeOnly: true);
+      await settle(tester);
+      engine.holdInstall!.complete();
+      await settle(tester);
+      await advance(tester, const Duration(milliseconds: 2100));
+      expect(patchFile().existsSync(), isFalse);
+      expect(rollbackRecord().readAsStringSync(), contains('"boot_loop"'),
+          reason: 'kept while the device has not said');
+
+      // The answer comes in at 30 s.
+      await advance(tester, const Duration(seconds: 28));
+      await advance(tester, const Duration(minutes: 1));
+      expect(CodePush.status.value, off);
+      expect(rollbackRecord().existsSync(), isFalse);
+      expect(model.posts, isEmpty);
+      CodePush.dispose();
+    });
+
+    testWidgets(
+        'the patch that was taken off on an earlier launch is marked as '
+        'rolled back all the same, and its record is kept for the report — '
+        'here with the session that set the option already ended',
+        (tester) async {
+      engineRecordsEveryRemoval();
+      onAndroid(installer: () => Completer<String?>().future);
+      leaveRollbackRecord();
+      leaveInstalledRecord();
+      engine.holdInstall = Completer<void>();
+
+      // Made before the app started the SDK: nothing held it back.
+      await checkByHand(tester);
+      expect(engine.installsStarted, 1);
+
+      initInMain(storeOnly: true);
+      CodePush.dispose();
+      engine.holdInstall!.complete();
+      await settle(tester);
+      await advance(tester, const Duration(milliseconds: 2100));
+
+      expect(handResults, <bool>[false]);
+      expect(patchFile().existsSync(), isFalse);
+      expect(rolledBackMark().readAsStringSync(), contains('"patch-0"'));
+      expect(rollbackRecord().readAsStringSync(), contains('"boot_loop"'));
+      expect(model.posts, isEmpty);
+    });
+
+    testWidgets(
+        'the server\'s answer is about the patch that already awaits its '
+        'restart, on a device that does not say where the app came from: '
+        'no restart is asked for again, and the status says why',
+        (tester) async {
+      // Every check answered: the limit is not what this test is about.
+      model.limitPerDevice = false;
+      onAndroid(installer: () => Completer<String?>().future);
+      var ready = 0;
+
+      // main()'s check installs the patch.
+      initInMain(onUpdateReady: () => ready++);
+      await settle(tester);
+      expect(summary(), oneInstall);
+      expect(CodePush.isRestartPending, isTrue);
+      expect(ready, 1);
+
+      // A check by hand is with the server when the option is set.
+      model.holdUpdates = Completer<void>();
+      await checkByHand(tester, onUpdateReady: () => ready++);
+      await tester.pumpWidget(host(overlay(config: storeOnlyConfig)));
+      await settle(tester);
+      model.holdUpdates!.complete();
+      await settle(tester);
+      // The device is given its two seconds, and says nothing.
+      await advance(tester, const Duration(seconds: 5));
+
+      expect(handResults, <bool>[false]);
+      expect(model.outcomes, <String>['offer', 'offer']);
+      expect(model.patchRequests, 1);
+      expect(ready, 1);
+      expect(find.text(banner), findsNothing);
+      expect(CodePush.status.value, unknown);
+      expect(patchFile().existsSync(), isTrue,
+          reason: 'on a build from anywhere else this patch is its update');
+    });
   });
 
   group('a patch installed before the option was set', () {
