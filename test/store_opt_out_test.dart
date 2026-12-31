@@ -10,7 +10,10 @@ import 'support/update_server_model.dart';
 
 /// `disableOnPlayStoreInstalls`: on a build installed from the Play Store,
 /// with the option on, no update check goes out — whoever asks for one, and
-/// for the rest of the app run once the option has been set.
+/// for the rest of the app run once the option has been set — nothing is
+/// installed, also not by `CodePush.installPatch`, and nothing is sent to the
+/// update server at all. The same holds for as long as the device has not
+/// said where the app was installed from.
 ///
 /// The harness is the one `overlay_session_test.dart` uses — the real update
 /// cycle, the server answered in-process, everything on the test clock — on a
@@ -28,6 +31,19 @@ void main() {
   // What `CodePush.status` reads once the option keeps updates off.
   const off = 'OTA off (store-installed build)';
   const offPatchRemoved = 'OTA off (store-installed build) — patch removed';
+
+  // …and while the device has not said where the app was installed from.
+  const unknown = 'OTA off (install source unknown)';
+  const unknownPatchRemoved =
+      'OTA off (install source unknown) — patch removed';
+
+  // What `CodePush.installPatch` throws in the two cases.
+  const refusedOnPlayStore =
+      'CodePushException: Patch not installed: disableOnPlayStoreInstalls '
+      'leaves this Play Store install to the store.';
+  const refusedWhileUnknown =
+      'CodePushException: Patch not installed: disableOnPlayStoreInstalls is '
+      'set, and the device has not said where the app was installed from.';
 
   const nothingSent = 'updates=0 outcomes=[] downloads=0 installs=0';
   const oneInstall = 'updates=1 outcomes=[offer] downloads=1 installs=1';
@@ -60,6 +76,10 @@ void main() {
   /// What each check made by hand returned, in the order they ended.
   late List<bool> handResults;
 
+  /// What each `CodePush.installPatch` made by hand came to, in the order
+  /// they ended: `installed`, or what it threw.
+  late List<String> installResults;
+
   /// How often the device was asked where the app was installed from, and
   /// for the hash of the app's own code — which a check asks for before it
   /// puts its request together.
@@ -76,6 +96,7 @@ void main() {
     HttpOverrides.global = InProcessHttp(model);
     statuses = <String>[];
     handResults = <bool>[];
+    installResults = <String>[];
     installerLookups = 0;
     appLibHashLookups = 0;
     CodePush.debugResetBaselineHashCache();
@@ -188,6 +209,62 @@ void main() {
   /// The device id the client creates for its first update check.
   File deviceIdFile() => File('${patchDir.path}/device_id');
 
+  /// A device that takes [time] over every answer.
+  FutureOr<String?> Function() after(Duration time, String? installer) =>
+      () => Future<String?>.delayed(time, () => installer);
+
+  /// A patch the app hands over itself. What became of it lands in
+  /// [installResults] once the call has ended.
+  Future<void> installByHand(WidgetTester tester) async {
+    unawaited(CodePush.installPatch(Uint8List.fromList(<int>[1, 2, 3])).then(
+      (_) => installResults.add('installed'),
+      onError: (Object error) => installResults.add('$error'),
+    ));
+    await settle(tester);
+  }
+
+  /// The record the engine leaves when it takes a patch off the device,
+  /// which the client reports to the server the next time it starts.
+  File rollbackRecord() => File('${patchDir.path}/rollback_info.json');
+
+  /// A patch was taken off on an earlier launch, and nobody has reported
+  /// it yet.
+  void leaveRollbackRecord() => rollbackRecord().writeAsStringSync(
+        '{"reason":"boot_loop","patch_version":"1.0.0+1","boot_count":3,'
+        '"rolled_back_at":1767139200}',
+      );
+
+  /// The reports of such a removal the server has received.
+  List<ModelPost> rollbackReports() => model.posts
+      .where((post) =>
+          post.path.endsWith('/api/v1/telemetry/client-error') &&
+          post.body['kind'] == 'auto_rollback')
+      .toList();
+
+  /// Parks the engine's answer to [method] until the returned completer
+  /// completes. With [thenFails] the engine then fails that call, and the
+  /// calls named in [alsoFailing] fail at once; every other call is
+  /// answered as before.
+  Completer<void> holdEngineCall(
+    String method, {
+    bool thenFails = false,
+    Set<String> alsoFailing = const <String>{},
+  }) {
+    final hold = Completer<void>();
+    binding.defaultBinaryMessenger.setMockMethodCallHandler(engineChannel,
+        (MethodCall call) async {
+      if (call.method == method) {
+        await hold.future;
+        if (thenFails) throw PlatformException(code: 'unavailable');
+      }
+      if (alsoFailing.contains(call.method)) {
+        throw PlatformException(code: 'unavailable');
+      }
+      return engine.handle(call);
+    });
+    return hold;
+  }
+
   group('on a Play Store install, with the option on', () {
     testWidgets(
         'the session checks neither when it starts nor later, and the status '
@@ -293,28 +370,48 @@ void main() {
     });
 
     testWidgets(
-        'installPatch is not covered: it installs the patch it is given — '
-        'which goes again the next time a session starts', (tester) async {
+        'installPatch installs nothing: it throws, and the engine is never '
+        'handed the patch', (tester) async {
       onAndroid(installer: () => playStore);
+      await tester.pumpWidget(host(overlay(config: storeOnlyConfig)));
+      await settle(tester);
+      expect(CodePush.status.value, off);
+
+      await installByHand(tester);
+
+      expect(installResults, <String>[refusedOnPlayStore]);
+      expect(engine.installsStarted, 0);
+      expect(patchFile().existsSync(), isFalse);
+      expect(CodePush.isRestartPending, isFalse);
+      expect(CodePush.status.value, off);
+    });
+
+    testWidgets(
+        'nothing is sent about a patch that was taken off the device '
+        'either: not when a session starts, not when the next one does, '
+        'and not by a check that is not made', (tester) async {
+      onAndroid(installer: () => playStore);
+      leaveRollbackRecord();
+
       await tester.pumpWidget(host(overlay(
         key: const ValueKey<String>('first'),
         config: storeOnlyConfig,
       )));
       await settle(tester);
-      expect(CodePush.status.value, off);
-
-      await CodePush.installPatch(Uint8List.fromList(<int>[1, 2, 3]));
-      await settle(tester);
-      expect(patchFile().existsSync(), isTrue);
-      expect(CodePush.status.value, off, reason: 'the option says nothing');
-
+      await advance(tester, const Duration(minutes: 1));
       await tester.pumpWidget(host(overlay(
         key: const ValueKey<String>('second'),
         config: storeOnlyConfig,
       )));
       await settle(tester);
-      expect(patchFile().existsSync(), isFalse);
-      expect(CodePush.status.value, offPatchRemoved);
+      await resume(tester);
+      await checkByHand(tester);
+      await advance(tester, config.checkInterval);
+
+      expect(model.posts, isEmpty);
+      expect(summary(), nothingSent);
+      expect(rollbackRecord().existsSync(), isTrue,
+          reason: 'kept for a run of the app in which updates are on');
     });
 
     testWidgets(
@@ -518,6 +615,68 @@ void main() {
 
       expect(summary(), oneInstall);
       expect(handResults, <bool>[true]);
+      expect(installerLookups, 0);
+    });
+
+    testWidgets(
+        'on an install from another store, a patch that was taken off on '
+        'an earlier launch is reported as it is without the option',
+        (tester) async {
+      model.patch = null;
+      onAndroid(installer: () => anotherStore);
+      leaveRollbackRecord();
+
+      await tester.pumpWidget(host(overlay(config: storeOnlyConfig)));
+      await settle(tester);
+
+      expect(rollbackReports(), hasLength(1));
+      expect(rollbackRecord().existsSync(), isFalse,
+          reason: 'reported, so not reported again');
+    });
+
+    testWidgets(
+        'installPatch installs the patch it is given on an install from '
+        'another store', (tester) async {
+      model.patch = null;
+      onAndroid(installer: () => anotherStore);
+      await tester.pumpWidget(host(overlay(config: storeOnlyConfig)));
+      await settle(tester);
+
+      await installByHand(tester);
+
+      expect(installResults, <String>['installed']);
+      expect(patchFile().existsSync(), isTrue);
+      expect(installerLookups, 1);
+    });
+
+    testWidgets(
+        'and on a Play Store install without the option, where the device '
+        'is not asked', (tester) async {
+      model.patch = null;
+      onAndroid(installer: () => playStore);
+      await tester.pumpWidget(host(overlay(config: config)));
+      await settle(tester);
+
+      await installByHand(tester);
+
+      expect(installResults, <String>['installed']);
+      expect(patchFile().existsSync(), isTrue);
+      expect(installerLookups, 0);
+    });
+
+    testWidgets(
+        'and on a build that is not Android, with the option: the device '
+        'is not asked there either', (tester) async {
+      model.patch = null;
+      // The platform side would say "the Play Store" — if it were asked.
+      answerPlatformSide(() => playStore);
+      await tester.pumpWidget(host(overlay(config: storeOnlyConfig)));
+      await settle(tester);
+
+      await installByHand(tester);
+
+      expect(installResults, <String>['installed']);
+      expect(patchFile().existsSync(), isTrue);
       expect(installerLookups, 0);
     });
   });
@@ -757,23 +916,33 @@ void main() {
 
     testWidgets(
         'a device that does not answer is given two seconds each time it is '
-        'asked — no less and no more; then updates stay on', (tester) async {
+        'asked — no less and no more; then the check is not made, and '
+        'nothing is put together for one', (tester) async {
       onAndroid(installer: () => Completer<String?>().future);
 
       await tester.pumpWidget(host(overlay(config: storeOnlyConfig)));
       await settle(tester);
-      // Asked when the session starts, when its first check starts, and
-      // once more before that check's request goes out.
-      await advance(tester, const Duration(milliseconds: 5900));
-      expect(installerLookups, 3);
-      expect(summary(), nothingSent, reason: 'the device may still answer');
+      // Asked when the session starts…
+      await advance(tester, const Duration(milliseconds: 1900));
+      expect(installerLookups, 1);
+      expect(statuses, isEmpty, reason: 'the device may still answer');
 
+      // …and again when its first check starts.
       await advance(tester, const Duration(milliseconds: 200));
-      expect(model.updateRequests, hasLength(1));
+      expect(statuses, <String>[unknown]);
+      expect(installerLookups, 2);
 
+      await advance(tester, const Duration(milliseconds: 1800));
+      expect(installerLookups, 2);
       await advance(tester, const Duration(seconds: 30));
-      expect(summary(), oneInstall);
-      expect(find.text(banner), findsOneWidget);
+      expect(installerLookups, 2, reason: 'the check stopped where it was');
+      expect(summary(), nothingSent);
+      expect(model.posts, isEmpty);
+      expect(statuses, <String>[unknown]);
+      expect(appLibHashLookups, 0);
+      expect(deviceIdFile().existsSync(), isFalse,
+          reason: 'a check that is not made creates no device id');
+      expect(find.text(banner), findsNothing);
     });
 
     for (final installer in <String>[playStore, anotherStore]) {
@@ -810,138 +979,152 @@ void main() {
   });
 
   group('when the device cannot say where the app came from', () {
-    testWidgets(
-        'updates stay on: a patch is installed and announced, as on any '
-        'other install', (tester) async {
-      onAndroid(
-        installer: () => throw PlatformException(code: 'unavailable'),
-      );
-
-      await tester.pumpWidget(host(overlay(config: storeOnlyConfig)));
-      await settle(tester);
-      expect(summary(), oneInstall);
-      expect(find.text(banner), findsOneWidget);
-
-      await resume(tester);
-      expect(model.updateRequests, hasLength(2));
-      expect(find.text(banner), findsOneWidget);
-    });
-
-    testWidgets(
-        'updates stay on — and the next check asks again, so an answer that '
-        'comes later still counts', (tester) async {
-      // Nothing to install: this test counts checks.
-      model.patch = null;
-      var lookupFails = true;
-      onAndroid(
-        installer: () => lookupFails
-            ? throw PlatformException(code: 'unavailable')
-            : playStore,
-      );
-
-      await tester.pumpWidget(host(overlay(config: storeOnlyConfig)));
-      await settle(tester);
-      expect(model.outcomes, <String>['no_patch'],
-          reason: 'not known to be a Play Store install: the check goes out');
-      expect(installerLookups, greaterThan(1),
-          reason: 'a lookup that failed is not remembered');
-
-      // The device answers from here on: the Play Store.
-      lookupFails = false;
-      await resume(tester);
-      expect(model.updateRequests, hasLength(1), reason: 'on resume');
-      expect(CodePush.status.value, off);
-
-      await checkByHand(tester);
-      expect(model.updateRequests, hasLength(1), reason: 'by hand');
-      expect(handResults, <bool>[false]);
-
-      await advance(tester, config.checkInterval);
-      expect(model.updateRequests, hasLength(1), reason: 'periodic');
-      expect(CodePush.status.value, off);
-    });
-
-    testWidgets(
-        'the retry of a rate-limited check is not made once the device has '
-        'answered "the Play Store"', (tester) async {
-      var lookupFails = true;
-      onAndroid(
-        installer: () => lookupFails
-            ? throw PlatformException(code: 'unavailable')
-            : playStore,
-      );
-      model.deviceCheckedEarlier(const Duration(minutes: 4));
-
-      await tester.pumpWidget(host(overlay(config: storeOnlyConfig)));
-      await settle(tester);
-      expect(CodePush.status.value, 'Rate limited — retrying in 360s');
-
-      lookupFails = false;
-      await advance(tester, const Duration(seconds: 360));
-      expect(summary(),
-          'updates=1 outcomes=[rate_limited] downloads=0 installs=0');
-      expect(CodePush.status.value, off);
-
-      await advance(tester, const Duration(hours: 2));
-      expect(model.updateRequests, hasLength(1));
-    });
-
-    // Every lookup of this run failed, so a patch went in. The device then
-    // answers the next check, whichever that is.
-    for (final learner in <String>['on resume', 'by hand', 'periodic']) {
+    // Two ways of not saying: the question fails, or there is nobody on the
+    // platform side to put it to.
+    for (final nobodyToAsk in <bool>[false, true]) {
       testWidgets(
-          'a patch installed while the device could not say is removed '
-          'again by the first check to learn that this is a Play Store '
-          'install — here the one $learner — and no restart is asked for '
-          'any more', (tester) async {
-        var lookupFails = true;
+          'updates stay off — here because '
+          '${nobodyToAsk ? 'there is nobody to ask' : 'the question fails'}'
+          ': no check goes out, whoever asks for one, nothing is installed, '
+          'and the status says why', (tester) async {
         onAndroid(
-          installer: () => lookupFails
-              ? throw PlatformException(code: 'unavailable')
-              : playStore,
+          installer: () => throw (nobodyToAsk
+              ? MissingPluginException()
+              : PlatformException(code: 'unavailable')),
         );
 
         await tester.pumpWidget(host(overlay(config: storeOnlyConfig)));
         await settle(tester);
-        expect(summary(), oneInstall);
-        expect(CodePush.isRestartPending, isTrue);
-        expect(find.text(banner), findsOneWidget);
-        expect(engine.rollbacks, 0);
+        expect(CodePush.status.value, unknown);
 
-        lookupFails = false;
-        switch (learner) {
-          case 'on resume':
-            await resume(tester);
-          case 'by hand':
-            await checkByHand(tester);
-            expect(handResults, <bool>[false]);
-          default:
-            await advance(tester, config.checkInterval);
-        }
-        expect(summary(), oneInstall, reason: 'that check was not made');
-        expect(patchFile().existsSync(), isFalse);
-        expect(CodePush.isRestartPending, isFalse);
-        expect(CodePush.status.value, offPatchRemoved);
-        expect(find.text(banner), findsNothing);
-        expect(engine.rollbacks, 1);
-
-        // From here on nothing is asked, and nothing is looked for.
         await resume(tester);
         await checkByHand(tester);
+        await checkByHand(tester, channel: 'beta');
         await advance(tester, config.checkInterval * 2);
-        expect(summary(), oneInstall);
-        expect(engine.rollbacks, 1);
-        expect(CodePush.status.value, offPatchRemoved);
+
+        expect(handResults, <bool>[false, false]);
+        expect(summary(), nothingSent);
+        expect(model.posts, isEmpty);
+        expect(CodePush.status.value, unknown);
         expect(find.text(banner), findsNothing);
+        expect(appLibHashLookups, 0);
+        expect(deviceIdFile().existsSync(), isFalse,
+            reason: 'a check that is not made creates no device id');
+        expect(installerLookups, greaterThan(4),
+            reason: 'a lookup that failed is not remembered: every check '
+                'asks again');
       });
+    }
+
+    testWidgets(
+        'a patch from an earlier launch is left where it is, and the launch '
+        'still counts as a good one', (tester) async {
+      onAndroid(
+        installer: () => throw PlatformException(code: 'unavailable'),
+      );
+      patchFile().writeAsStringSync('installed-on-an-earlier-launch');
+
+      await tester.pumpWidget(host(overlay(config: storeOnlyConfig)));
+      await settle(tester);
+      await advance(tester, const Duration(seconds: 11));
+
+      expect(summary(), nothingSent);
+      expect(patchFile().existsSync(), isTrue,
+          reason: 'on a build from anywhere else this patch is its update');
+      expect(engine.rollbacks, 0);
+      expect(engine.launchSuccessReports, 1);
+      expect(CodePush.status.value, unknown);
+    });
+
+    testWidgets(
+        'a patch that was taken off on an earlier launch is not reported '
+        'while the device cannot say', (tester) async {
+      onAndroid(
+        installer: () => throw PlatformException(code: 'unavailable'),
+      );
+      leaveRollbackRecord();
+
+      await tester.pumpWidget(host(overlay(config: storeOnlyConfig)));
+      await settle(tester);
+      await resume(tester);
+      await advance(tester, config.checkInterval);
+
+      expect(model.posts, isEmpty);
+      expect(summary(), nothingSent);
+      expect(rollbackRecord().existsSync(), isTrue);
+    });
+
+    // Every lookup of this run has failed so far. The device then answers
+    // the next check, whichever that is.
+    for (final installer in <String>[playStore, anotherStore]) {
+      final store = installer == playStore;
+
+      for (final learner in <String>['on resume', 'by hand', 'periodic']) {
+        testWidgets(
+            'once the device can say "'
+            '${store ? 'the Play Store' : 'another store'}", the first '
+            'check to ask — here the one $learner — is '
+            '${store ? 'not made, and a patch from an earlier launch goes' : 'made, once, and the patch is installed and announced'}',
+            (tester) async {
+          var lookupFails = true;
+          onAndroid(
+            installer: () => lookupFails
+                ? throw PlatformException(code: 'unavailable')
+                : installer,
+          );
+          if (store) {
+            patchFile().writeAsStringSync('installed-on-an-earlier-launch');
+          }
+
+          await tester.pumpWidget(host(overlay(config: storeOnlyConfig)));
+          await settle(tester);
+          expect(summary(), nothingSent);
+          expect(CodePush.status.value, unknown);
+          expect(engine.rollbacks, 0);
+
+          lookupFails = false;
+          switch (learner) {
+            case 'on resume':
+              await resume(tester);
+            case 'by hand':
+              await checkByHand(tester);
+              expect(handResults, <bool>[!store]);
+            default:
+              await advance(tester, config.checkInterval);
+          }
+          if (store) {
+            expect(summary(), nothingSent);
+            expect(patchFile().existsSync(), isFalse);
+            expect(CodePush.status.value, offPatchRemoved);
+            expect(engine.rollbacks, 1);
+          } else {
+            expect(summary(), oneInstall,
+                reason: 'the check the session could not make is this one');
+            expect(CodePush.isRestartPending, isTrue);
+            expect(find.text(banner), findsOneWidget);
+          }
+
+          // From here on the device is not asked, and on a Play Store
+          // install nothing is asked of the server or looked for.
+          final asked = installerLookups;
+          await resume(tester);
+          await advance(tester, config.checkInterval * 2);
+          expect(installerLookups, asked);
+          if (store) {
+            expect(summary(), nothingSent);
+            expect(engine.rollbacks, 1);
+            expect(CodePush.status.value, offPatchRemoved);
+            expect(find.text(banner), findsNothing);
+          } else {
+            expect(engine.installs, 1);
+            expect(find.text(banner), findsOneWidget);
+          }
+        });
+      }
     }
   });
 
   group('when the device answers late', () {
-    /// The device takes [time] over every answer.
-    FutureOr<String?> Function() after(Duration time, String? installer) =>
-        () => Future<String?>.delayed(time, () => installer);
-
     testWidgets(
         'three seconds for "the Play Store", every time it is asked: too '
         'late for the caller that asked, in time for the next — nothing is '
@@ -989,8 +1172,8 @@ void main() {
     });
 
     testWidgets(
-        'three seconds for "another store": updates stay on, and the first '
-        'check goes out once the answer is in', (tester) async {
+        'three seconds for "another store": the first check goes out once '
+        'the answer is in', (tester) async {
       onAndroid(installer: after(const Duration(seconds: 3), anotherStore));
 
       await tester.pumpWidget(host(overlay(config: storeOnlyConfig)));
@@ -1003,35 +1186,144 @@ void main() {
     });
 
     testWidgets(
-        'an answer that arrives when nobody is waiting for it is remembered: '
-        'the next check is not made, the device is not asked again, and the '
-        'patch installed in the meantime is removed', (tester) async {
+        'an answer that arrives when nobody is waiting for it is acted on '
+        'then and there. "The Play Store": the status says so, a patch '
+        'from an earlier launch goes, and the device is not asked again',
+        (tester) async {
       onAndroid(installer: after(const Duration(seconds: 30), playStore));
+      patchFile().writeAsStringSync('installed-on-an-earlier-launch');
 
-      // No answer in time for the session or for any step of its first
-      // check: the patch goes in.
+      // No answer in time for the session, nor for its first check.
       await tester.pumpWidget(host(overlay(config: storeOnlyConfig)));
       await settle(tester);
-      await advance(tester, const Duration(seconds: 20));
-      expect(summary(), oneInstall);
-      expect(find.text(banner), findsOneWidget);
+      await advance(tester, const Duration(seconds: 29));
+      expect(summary(), nothingSent);
+      expect(CodePush.status.value, unknown);
+      expect(patchFile().existsSync(), isTrue,
+          reason: 'on a build from anywhere else this patch is its update');
+      expect(engine.rollbacks, 0);
       final asked = installerLookups;
 
-      // The answers come in, one after the other.
-      await advance(tester, const Duration(seconds: 40));
+      // The first answer comes in.
+      await advance(tester, const Duration(seconds: 2));
+      expect(patchFile().existsSync(), isFalse);
+      expect(CodePush.status.value, offPatchRemoved);
+      expect(engine.rollbacks, 1);
 
       await resume(tester);
+      await checkByHand(tester);
+      await advance(tester, config.checkInterval);
+      expect(handResults, <bool>[false]);
       expect(installerLookups, asked);
-      expect(summary(), oneInstall);
-      expect(patchFile().existsSync(), isFalse);
-      expect(CodePush.isRestartPending, isFalse);
-      expect(CodePush.status.value, offPatchRemoved);
+      expect(summary(), nothingSent);
+      expect(model.posts, isEmpty);
+      expect(engine.rollbacks, 1);
       expect(find.text(banner), findsNothing);
     });
 
     testWidgets(
+        '"another store": the check the session could not make goes out — '
+        'once — and the patch is installed and announced', (tester) async {
+      onAndroid(installer: after(const Duration(seconds: 30), anotherStore));
+
+      await tester.pumpWidget(host(overlay(config: storeOnlyConfig)));
+      await settle(tester);
+      await advance(tester, const Duration(seconds: 29));
+      expect(summary(), nothingSent);
+      expect(CodePush.status.value, unknown);
+      expect(find.text(banner), findsNothing);
+
+      await advance(tester, const Duration(seconds: 2));
+      expect(summary(), oneInstall);
+      expect(find.text(banner), findsOneWidget);
+
+      // The answers to the later questions change nothing.
+      await advance(tester, const Duration(minutes: 1));
+      expect(summary(), oneInstall);
+      expect(installerLookups, 2);
+    });
+
+    testWidgets(
+        'a check about the same configuration that is waiting for the '
+        'device when that answer comes in is the one that is made: the '
+        'session does not check a second time', (tester) async {
+      // Every check answered, nothing to install: this test counts checks.
+      model.limitPerDevice = false;
+      model.patch = null;
+      onAndroid(installer: after(const Duration(seconds: 30), anotherStore));
+
+      await tester.pumpWidget(host(overlay(config: storeOnlyConfig)));
+      await settle(tester);
+      await advance(tester, const Duration(seconds: 29));
+
+      // Asks afresh at 29 s, and waits for that answer until 31 s. The
+      // answer to the session's question comes in at 30 s.
+      await checkByHand(tester);
+      await advance(tester, const Duration(milliseconds: 1500));
+      expect(model.updateRequests, isEmpty);
+
+      await advance(tester, const Duration(seconds: 1));
+      expect(model.updateRequests, hasLength(1));
+      expect(handResults, <bool>[false], reason: 'nothing was published');
+
+      await advance(tester, const Duration(minutes: 1));
+      expect(model.updateRequests, hasLength(1));
+    });
+
+    testWidgets(
+        'a check about another channel does not stand in for it: the '
+        'session makes its own when that one has ended', (tester) async {
+      model.limitPerDevice = false;
+      model.patch = null;
+      onAndroid(installer: after(const Duration(seconds: 30), anotherStore));
+
+      await tester.pumpWidget(host(overlay(config: storeOnlyConfig)));
+      await settle(tester);
+      await advance(tester, const Duration(seconds: 29));
+
+      await checkByHand(tester, channel: 'beta');
+      await advance(tester, const Duration(milliseconds: 2500));
+
+      expect(
+        model.updateRequests.map((uri) => uri.queryParameters['channel']),
+        <String>['beta', 'production'],
+      );
+      await advance(tester, const Duration(minutes: 1));
+      expect(model.updateRequests, hasLength(2));
+    });
+
+    for (final installer in <String>[playStore, anotherStore]) {
+      final store = installer == playStore;
+
+      testWidgets(
+          'a patch that was taken off on an earlier launch is '
+          '${store ? 'never reported when that answer is "the Play Store"' : 'reported once that answer is "another store" — once, and not before'}',
+          (tester) async {
+        model.patch = null;
+        onAndroid(installer: after(const Duration(seconds: 30), installer));
+        leaveRollbackRecord();
+
+        await tester.pumpWidget(host(overlay(config: storeOnlyConfig)));
+        await settle(tester);
+        await advance(tester, const Duration(seconds: 29));
+        expect(model.posts, isEmpty);
+        expect(rollbackRecord().existsSync(), isTrue);
+
+        await advance(tester, const Duration(seconds: 2));
+        await advance(tester, const Duration(minutes: 1));
+        if (store) {
+          expect(model.posts, isEmpty);
+          expect(rollbackRecord().existsSync(), isTrue);
+        } else {
+          expect(rollbackReports(), hasLength(1));
+          expect(rollbackRecord().existsSync(), isFalse);
+        }
+      });
+    }
+
+    testWidgets(
         'a lookup that fails after its caller has stopped waiting changes '
-        'nothing: updates stay on', (tester) async {
+        'nothing: updates stay off', (tester) async {
       onAndroid(
         installer: () => Future<String?>.delayed(
           const Duration(seconds: 3),
@@ -1043,8 +1335,9 @@ void main() {
       await settle(tester);
       await advance(tester, const Duration(seconds: 20));
 
-      expect(summary(), oneInstall);
-      expect(find.text(banner), findsOneWidget);
+      expect(summary(), nothingSent);
+      expect(CodePush.status.value, unknown);
+      expect(find.text(banner), findsNothing);
     });
 
     testWidgets(
@@ -1273,10 +1566,8 @@ void main() {
       await settle(tester);
       expect(CodePush.status.value, off);
 
-      // The app installs a patch of its own in the meantime.
-      await CodePush.installPatch(Uint8List.fromList(<int>[1, 2, 3]));
-      await settle(tester);
-      expect(patchFile().existsSync(), isTrue);
+      // A patch turns up on the device in the meantime.
+      patchFile().writeAsStringSync('restored-with-the-app-data');
 
       await tester.pumpWidget(host(overlay(config: config)));
       await settle(tester);
@@ -1475,6 +1766,332 @@ void main() {
       await resume(tester);
       expect(model.updateRequests, hasLength(2));
       expect(CodePush.status.value, off);
+    });
+  });
+
+  group('installPatch, once the option is set', () {
+    for (final installer in <String>[playStore, anotherStore]) {
+      final store = installer == playStore;
+
+      testWidgets(
+          'waits for the device to say where the app was installed from, '
+          'and installs '
+          '${store ? 'nothing when it is the Play Store' : 'the patch when it is anywhere else'}',
+          (tester) async {
+        final answer = Completer<String?>();
+        onAndroid(installer: () => answer.future);
+        initInMain(storeOnly: true);
+        await settle(tester);
+
+        await installByHand(tester);
+        expect(installResults, isEmpty, reason: 'still waiting');
+        expect(engine.installsStarted, 0);
+
+        answer.complete(installer);
+        await settle(tester);
+        if (store) {
+          expect(installResults, <String>[refusedOnPlayStore]);
+          expect(engine.installsStarted, 0);
+          expect(patchFile().existsSync(), isFalse);
+        } else {
+          expect(installResults, <String>['installed']);
+          expect(patchFile().existsSync(), isTrue);
+        }
+        CodePush.dispose();
+      });
+    }
+
+    testWidgets(
+        'on a device that does not answer it waits two seconds, installs '
+        'nothing and says why', (tester) async {
+      model.patch = null;
+      onAndroid(installer: () => Completer<String?>().future);
+      initInMain(storeOnly: true);
+      await settle(tester);
+
+      await installByHand(tester);
+      await advance(tester, const Duration(milliseconds: 1900));
+      expect(installResults, isEmpty);
+
+      await advance(tester, const Duration(milliseconds: 200));
+      expect(installResults, <String>[refusedWhileUnknown]);
+      expect(engine.installsStarted, 0);
+      expect(patchFile().existsSync(), isFalse);
+      expect(CodePush.status.value, unknown);
+
+      CodePush.dispose();
+      await advance(tester, const Duration(seconds: 2));
+    });
+
+    for (final device in <String>['the Play Store', 'another store', 'none']) {
+      testWidgets(
+          'an install that was under way when the option was set is '
+          '${device == 'another store' ? 'kept on an install from another store' : 'taken out again, and the call throws, '}'
+          '${device == 'the Play Store' ? 'on a Play Store install' : ''}'
+          '${device == 'none' ? 'when the device does not say where the app came from' : ''}',
+          (tester) async {
+        model.patch = null;
+        engine.holdInstall = Completer<void>();
+        onAndroid(
+          installer: switch (device) {
+            'the Play Store' => () => playStore,
+            'another store' => () => anotherStore,
+            _ => () => Completer<String?>().future,
+          },
+        );
+
+        // Handed over before the app started the SDK: nothing held it back.
+        await installByHand(tester);
+        expect(engine.installsStarted, 1);
+
+        initInMain(storeOnly: true);
+        await settle(tester);
+        engine.holdInstall!.complete();
+        await settle(tester);
+        switch (device) {
+          case 'the Play Store':
+            expect(installResults, <String>[refusedOnPlayStore]);
+            expect(patchFile().existsSync(), isFalse);
+            expect(CodePush.status.value, offPatchRemoved);
+          case 'another store':
+            expect(installResults, <String>['installed']);
+            expect(patchFile().existsSync(), isTrue);
+          default:
+            expect(installResults, isEmpty, reason: 'the device may answer');
+            expect(patchFile().existsSync(), isTrue);
+            await advance(tester, const Duration(milliseconds: 2100));
+            expect(installResults, <String>[refusedWhileUnknown]);
+            expect(patchFile().existsSync(), isFalse);
+            expect(CodePush.status.value, unknownPatchRemoved);
+        }
+
+        CodePush.dispose();
+        await advance(tester, const Duration(seconds: 2));
+      });
+    }
+  });
+
+  group('a check that was under way when the option was set', () {
+    for (final device in <String>['the Play Store', 'another store', 'none']) {
+      testWidgets(
+          'the patch it was offered is '
+          '${device == 'another store' ? 'fetched and installed on an install from another store' : 'not fetched '}'
+          '${device == 'the Play Store' ? 'on a Play Store install' : ''}'
+          '${device == 'none' ? 'when the device does not say where the app came from' : ''}',
+          (tester) async {
+        final probe = holdEngineCall('CodePush.getEngineAbi');
+        onAndroid(
+          installer: switch (device) {
+            'the Play Store' => () => playStore,
+            'another store' => () => anotherStore,
+            _ => () => Completer<String?>().future,
+          },
+        );
+
+        // The server has answered main()'s check with an offer, and the
+        // client is looking at it.
+        initInMain();
+        await settle(tester);
+        expect(model.outcomes, <String>['offer']);
+        expect(model.patchRequests, 0);
+
+        await tester.pumpWidget(host(overlay(config: storeOnlyConfig)));
+        await settle(tester);
+        probe.complete();
+        await settle(tester);
+        switch (device) {
+          case 'the Play Store':
+            expect(model.patchRequests, 0);
+            expect(CodePush.status.value, off);
+          case 'another store':
+            expect(summary(), oneInstall);
+            expect(find.text(banner), findsOneWidget);
+          default:
+            expect(model.patchRequests, 0, reason: 'the device may answer');
+            await advance(tester, const Duration(seconds: 30));
+            expect(model.patchRequests, 0);
+            expect(engine.installsStarted, 0);
+            expect(CodePush.status.value, unknown);
+            expect(find.text(banner), findsNothing);
+        }
+      });
+    }
+
+    for (final installer in <String>[playStore, anotherStore]) {
+      final store = installer == playStore;
+
+      testWidgets(
+          'an engine that cannot take the patch is '
+          '${store ? 'not reported on a Play Store install' : 'reported, as it is without the option, on an install from another store'}',
+          (tester) async {
+        final probe = holdEngineCall(
+          'CodePush.getEngineAbi',
+          thenFails: true,
+          alsoFailing: const <String>{'CodePush.getReleaseVersion'},
+        );
+        onAndroid(installer: () => installer);
+
+        initInMain();
+        await settle(tester);
+        expect(model.outcomes, <String>['offer']);
+
+        await tester.pumpWidget(host(overlay(config: storeOnlyConfig)));
+        await settle(tester);
+        probe.complete();
+        await settle(tester);
+
+        expect(model.patchRequests, 0);
+        expect(
+          model.posts.map((post) => post.body['kind']),
+          store ? isEmpty : <String>['incompatible_baseline'],
+        );
+      });
+    }
+
+    for (final installer in <String>[playStore, anotherStore]) {
+      final store = installer == playStore;
+
+      testWidgets(
+          'a patch it was installing, on a device that has not said where '
+          'the app came from, is taken out again and no restart is asked '
+          'for. When the device then says "'
+          '${store ? 'the Play Store", that is where it ends' : 'another store", the session checks again, and the patch is installed and announced'}',
+          (tester) async {
+        onAndroid(installer: after(const Duration(seconds: 30), installer));
+        engine.holdInstall = Completer<void>();
+        var ready = 0;
+
+        // Past its last network step: the install is inside the engine.
+        initInMain(onUpdateReady: () => ready++);
+        await settle(tester);
+        expect(engine.installsStarted, 1);
+
+        await tester.pumpWidget(host(overlay(config: storeOnlyConfig)));
+        await settle(tester);
+        engine.holdInstall!.complete();
+        await settle(tester);
+        expect(engine.installs, 1);
+        expect(CodePush.isRestartPending, isFalse,
+            reason: 'no restart is asked for before the answer');
+
+        // The device is given its two seconds, and says nothing.
+        await advance(tester, const Duration(milliseconds: 2100));
+        expect(patchFile().existsSync(), isFalse);
+        expect(CodePush.isRestartPending, isFalse);
+        expect(CodePush.status.value, unknownPatchRemoved);
+        expect(find.text(banner), findsNothing);
+        expect(ready, 0);
+
+        // The answer comes in at 30 s.
+        await advance(tester, const Duration(seconds: 28));
+        if (store) {
+          expect(CodePush.status.value, off);
+          await advance(tester, config.checkInterval);
+          expect(
+              summary(), 'updates=1 outcomes=[offer] downloads=1 installs=1');
+          expect(patchFile().existsSync(), isFalse);
+          expect(find.text(banner), findsNothing);
+        } else {
+          // The server answered this device half a minute ago, so it says
+          // when to come back — and the session does.
+          expect(CodePush.status.value, 'Rate limited — retrying in 570s');
+          await advance(tester, const Duration(seconds: 570));
+          expect(
+            summary(),
+            'updates=3 outcomes=[offer, rate_limited, offer] '
+            'downloads=2 installs=2',
+          );
+          expect(patchFile().existsSync(), isTrue);
+          expect(CodePush.isRestartPending, isTrue);
+          expect(find.text(banner), findsOneWidget);
+        }
+        expect(ready, 0, reason: 'the session it was for has been replaced');
+      });
+    }
+  });
+
+  group('a patch installed before the option was set', () {
+    for (final installer in <String>[playStore, anotherStore]) {
+      final store = installer == playStore;
+
+      testWidgets(
+          'on a device that has not said where the app came from: the '
+          'banner comes down as soon as the option is set, and '
+          '${store ? 'the patch goes when the device says "the Play Store"' : 'goes up again when the device says "another store"'}',
+          (tester) async {
+        // Every check answered: the limit is not what this test is about.
+        model.limitPerDevice = false;
+        onAndroid(installer: after(const Duration(seconds: 30), installer));
+
+        await tester.pumpWidget(host(overlay(
+          key: const ValueKey<String>('all-installs'),
+          config: config,
+        )));
+        await settle(tester);
+        expect(summary(), oneInstall);
+        expect(find.text(banner), findsOneWidget);
+        expect(installerLookups, 0);
+
+        await tester.pumpWidget(host(overlay(
+          key: const ValueKey<String>('store-only'),
+          config: storeOnlyConfig,
+        )));
+        expect(find.text(banner), findsNothing);
+
+        await settle(tester);
+        await advance(tester, const Duration(seconds: 29));
+        expect(find.text(banner), findsNothing);
+        expect(patchFile().existsSync(), isTrue,
+            reason: 'on a build from anywhere else this patch is its update');
+        expect(CodePush.isRestartPending, isTrue);
+        expect(summary(), oneInstall, reason: 'nothing since the option');
+
+        await advance(tester, const Duration(seconds: 2));
+        if (store) {
+          expect(patchFile().existsSync(), isFalse);
+          expect(CodePush.isRestartPending, isFalse);
+          expect(CodePush.status.value, offPatchRemoved);
+          expect(find.text(banner), findsNothing);
+        } else {
+          expect(patchFile().existsSync(), isTrue);
+          expect(CodePush.isRestartPending, isTrue);
+          expect(find.text(banner), findsOneWidget);
+        }
+
+        // The answers to the questions asked since change nothing.
+        await advance(tester, const Duration(minutes: 1));
+        expect(patchFile().existsSync(), !store);
+        expect(find.text(banner), store ? findsNothing : findsOneWidget);
+      });
+    }
+
+    testWidgets(
+        'the banner goes up again on the device\'s word alone: also when '
+        'the app has stopped the update cycle in the meantime, and no '
+        'check is there to raise it', (tester) async {
+      onAndroid(installer: after(const Duration(seconds: 30), anotherStore));
+
+      await tester.pumpWidget(host(overlay(
+        key: const ValueKey<String>('all-installs'),
+        config: config,
+      )));
+      await settle(tester);
+      expect(find.text(banner), findsOneWidget);
+
+      await tester.pumpWidget(host(overlay(
+        key: const ValueKey<String>('store-only'),
+        config: storeOnlyConfig,
+      )));
+      await settle(tester);
+      CodePush.dispose();
+      await advance(tester, const Duration(seconds: 29));
+      expect(find.text(banner), findsNothing);
+      statuses.clear();
+
+      await advance(tester, const Duration(seconds: 2));
+      expect(find.text(banner), findsOneWidget);
+      expect(statuses, isEmpty, reason: 'no check was made');
+      expect(summary(), oneInstall);
     });
   });
 }

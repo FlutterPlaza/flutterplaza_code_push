@@ -25,6 +25,12 @@
   your own: they send nothing and return `false`. Once set, the option holds
   until the app is restarted, also when a later `CodePush.init` or
   `CodePushOverlay` leaves it out.
+- **Behavior change:** with `disableOnPlayStoreInstalls` set, a Play Store
+  install now installs and sends nothing at all: `CodePush.installPatch` throws
+  there, and no report about a removed patch goes out. Updates also stay off
+  until the device has said where the app was installed from, so on a device
+  that never answers, a build from another store gets no updates while the
+  option is set.
 - `CodePushOverlay.bannerBuilder`: return a widget to show no banner
   (`const SizedBox.shrink()`) — it never accepted `null`. Keep side effects out
   of the builder; wire the handed `onRestart`/`onDismiss` to your UI instead.
