@@ -406,7 +406,7 @@ void main() {
       await settle(tester);
 
       expect(summary(), 'updates=1 outcomes=[scripted] downloads=0 installs=0');
-      expect(CodePush.status.value, 'Rate limited');
+      expect(CodePush.status.value, 'Rate limited (429)');
     });
 
     testWidgets(
@@ -427,7 +427,7 @@ void main() {
       model.holdUpdates!.complete();
       await settle(tester);
       expect(model.outcomes, <String>['scripted']);
-      expect(CodePush.status.value, 'Rate limited — retrying in 120s');
+      expect(CodePush.status.value, 'Rate limited (429) — retrying in 120s');
 
       await tester.pump(const Duration(seconds: 120));
       await settle(tester);

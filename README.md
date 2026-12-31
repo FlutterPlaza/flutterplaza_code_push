@@ -136,14 +136,14 @@ Checking when the app returns from the background is done by
 
 ### `CodePush.dispose()`
 
-Stops automatic update checking and cancels the launch timer. A check that is
-already in flight is not interrupted by this call: it runs to completion --
-including installing a patch it was already fetching, without calling
-`onUpdateReady` -- unless a later `CodePush.init` (or a `CodePushOverlay` being
-mounted) asks for a different configuration, or sets
+Stops automatic update checking and cancels the launch timer. A check that has
+already started is not interrupted by this call: it runs to completion --
+including downloading and installing a patch the server offers, without
+calling `onUpdateReady` -- unless a later `CodePush.init` (or a
+`CodePushOverlay` being mounted) asks for a different configuration, or sets
 `disableOnPlayStoreInstalls` and updates are not -- or not yet -- allowed for
-this install. No call interrupts a check on its own; `dispose` is not a way to
-keep a patch that is already on its way from installing.
+this install. `dispose` is therefore not a way to keep a patch that is already
+on its way from installing.
 
 ```dart
 CodePush.dispose();
@@ -185,8 +185,8 @@ prompt. One announcement per session; widgets with several listeners
 should observe `CodePush.status` / `CodePush.moduleResult` instead.
 
 If the server reports that this device checked too recently, or the request is
-refused with a 429, the call returns `false` with a `Rate limited` status. That
-is not "no update". When the app has
+refused with a 429, the call returns `false` with a `Rate limited` status
+(`Rate limited (429)` for the refusal). That is not "no update". When the app has
 not had the server's answer for this configuration since it was started --
 typically on the first check after the app was reopened -- a running session
 (`CodePush.init` or the overlay) repeats the check automatically once the wait
@@ -288,7 +288,7 @@ CodePush.status.addListener(() {
 Values include: `init`, `Checking server...`, `Downloading patch...`,
 `Patch active`, `No update (204)`, `Restart to apply`,
 `A check is already running`, `Rate limited`,
-`Rate limited — retrying in 600s`, etc.
+`Rate limited — retrying in 600s`, `Rate limited (429)`, etc.
 
 The patch-loaded value is exported as `CodePush.statusPatchActive` — compare
 against that constant rather than against a copy of the string.

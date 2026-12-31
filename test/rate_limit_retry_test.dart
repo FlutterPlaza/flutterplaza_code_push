@@ -848,7 +848,7 @@ void main() {
       await tester.pumpWidget(host(overlay(config: config)));
       await settle(tester);
       expect(model.outcomes, <String>['scripted']);
-      expect(CodePush.status.value, 'Rate limited — retrying in 120s');
+      expect(CodePush.status.value, 'Rate limited (429) — retrying in 120s');
 
       await advance(tester, const Duration(seconds: 119));
       expect(model.updateRequests, hasLength(1));
@@ -869,37 +869,68 @@ void main() {
       model.scriptedReplies.add(refusedFor120s);
       await resume(tester);
       expect(model.outcomes, <String>['no_patch', 'scripted']);
-      expect(CodePush.status.value, 'Rate limited');
+      expect(CodePush.status.value, 'Rate limited (429)');
 
       await advance(tester, const Duration(minutes: 30));
       expect(model.updateRequests, hasLength(2));
     });
 
     testWidgets(
-        'a 429 that names a wait moves a retry that was pending: the most '
-        'recent reply decides when', (tester) async {
+        'a 429 that names a wait leaves a retry that was pending where it '
+        'is: refusals neither bring it forward nor use it up', (tester) async {
+      await mountInsideAnEarlierWindow(tester);
+
+      // Six minutes of the device's window are left, and the repeat is
+      // due when it ends. Three checks on the way there are each
+      // refused for thirty seconds.
+      const refusedFor30s = ModelReply(
+        HttpStatus.tooManyRequests,
+        headers: <String, String>{'retry-after': '30'},
+      );
+      for (var i = 0; i < 3; i++) {
+        await advance(tester, const Duration(minutes: 1));
+        model.scriptedReplies.add(refusedFor30s);
+        await resume(tester);
+        expect(CodePush.status.value, 'Rate limited (429)');
+      }
+      expect(
+        model.outcomes,
+        <String>['rate_limited', 'scripted', 'scripted', 'scripted'],
+      );
+
+      // No repeat thirty seconds after any of them: had each refusal
+      // moved the repeat, it would have come inside the window, been
+      // told to wait, and the third would have been the last.
+      await advance(tester, const Duration(minutes: 2, seconds: 59));
+      expect(model.updateRequests, hasLength(4));
+
+      // The one that was pending comes when the window ends.
+      await advance(tester, const Duration(seconds: 1));
+      expect(
+        summary(),
+        'updates=5 outcomes=[rate_limited, scripted, scripted, scripted, '
+        'offer] downloads=1 installs=1',
+      );
+      expect(find.text(banner), findsOneWidget);
+    });
+
+    testWidgets(
+        'a 429 that names a longer wait than the pending retry has left '
+        'does not put it off either', (tester) async {
       model.patch = null;
       await mountInsideAnEarlierWindow(tester);
 
-      // Six minutes of the device's window are left. A minute in, a
-      // check is refused for two minutes.
-      await advance(tester, const Duration(minutes: 1));
+      // Five minutes in, one minute of the window is left; a check is
+      // refused for two.
+      await advance(tester, const Duration(minutes: 5));
       model.scriptedReplies.add(refusedFor120s);
       await resume(tester);
-      expect(CodePush.status.value, 'Rate limited — retrying in 120s');
+      expect(CodePush.status.value, 'Rate limited (429)');
 
-      // The repeat comes when the refusal said, inside the window still:
-      // it is told to wait for what is left of it, and comes again then.
-      await advance(tester, const Duration(seconds: 120));
+      await advance(tester, const Duration(minutes: 1));
       expect(
         model.outcomes,
-        <String>['rate_limited', 'scripted', 'rate_limited'],
-      );
-      expect(CodePush.status.value, 'Rate limited — retrying in 180s');
-      await advance(tester, const Duration(seconds: 180));
-      expect(
-        model.outcomes,
-        <String>['rate_limited', 'scripted', 'rate_limited', 'no_patch'],
+        <String>['rate_limited', 'scripted', 'no_patch'],
       );
     });
   });
@@ -971,7 +1002,7 @@ void main() {
     retrySurvives(
       'a check refused with a 429 that names no wait',
       const ModelReply(HttpStatus.tooManyRequests),
-      equals('Rate limited'),
+      equals('Rate limited (429)'),
     );
     retrySurvives(
       'a 200 that is not the server\'s',

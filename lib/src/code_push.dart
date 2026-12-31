@@ -707,7 +707,8 @@ abstract final class CodePush {
   /// came too soon, and the session's next regular check asks again. At
   /// most one retry is pending, and the most recent answer decides when
   /// it is due — or that none is, when that answer advertises no wait
-  /// the client can use.
+  /// the client can use. (A request refused with a 429 is not such an
+  /// answer: the caller arms a retry for it only when none is pending.)
   static Duration? _scheduleRateLimitRetry(
     _UpdateTarget target,
     Duration? advertised,
@@ -984,16 +985,19 @@ abstract final class CodePush {
       if (r.statusCode == HttpStatus.tooManyRequests) {
         // Not "no update" either: the request was refused for coming
         // too often, by the server or by something in front of it.
-        // When the refusal says how long to wait, that is when to ask
-        // again, on the same terms as above. When it does not, it says
-        // nothing about a wait that is already being sat out: a retry
-        // that was pending stays as it is.
-        final wait = r.retryAfter == null
+        // When no retry is pending and the refusal says how long to
+        // wait, that is when to ask again, on the same terms as above.
+        // A retry that is already pending stays as it is: it is due
+        // when the server said this device may ask again, and a
+        // refusal's own wait, often a shorter one, would only bring it
+        // forward to be told to wait — and use up one of the few
+        // retries.
+        final wait = r.retryAfter == null || _rateLimitRetryTimer != null
             ? null
             : _scheduleRateLimitRetry(target, r.retryAfter);
         status.value = wait == null
-            ? 'Rate limited'
-            : 'Rate limited — retrying in ${wait.inSeconds}s';
+            ? 'Rate limited (429)'
+            : 'Rate limited (429) — retrying in ${wait.inSeconds}s';
         return false;
       }
       if (r.statusCode != 200) {

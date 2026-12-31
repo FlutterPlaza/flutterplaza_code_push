@@ -11,9 +11,9 @@
   `Rate limited…` rather than `No update (204)` or `No update (429)`. If the
   app has had no answer yet since it was started, the check is repeated
   automatically after the wait the server asks for.
-- **Behavior change:** `CodePush.dispose()` stops the periodic checks but no
-  longer interrupts a check that is already in flight: that check finishes, and
-  installs a patch it was fetching, without calling `onUpdateReady`.
+- **Behavior change:** a check that is already in flight when
+  `CodePush.dispose()` is called no longer calls `onUpdateReady`. It still
+  finishes, and installs a patch the server offers.
 - Adds `CodePush.statusPatchActive`, a named constant for the
   `'Patch active'` status value (value unchanged).
 - Overlapping `checkAndInstall` calls now report their own reason
