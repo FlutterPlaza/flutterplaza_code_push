@@ -891,7 +891,7 @@ void main() {
         await advance(tester, const Duration(minutes: 1));
         model.scriptedReplies.add(refusedFor30s);
         await resume(tester);
-        expect(CodePush.status.value, 'Rate limited (429)');
+        expect(CodePush.status.value, 'Rate limited (429) — retry pending');
       }
       expect(
         model.outcomes,
@@ -925,7 +925,7 @@ void main() {
       await advance(tester, const Duration(minutes: 5));
       model.scriptedReplies.add(refusedFor120s);
       await resume(tester);
-      expect(CodePush.status.value, 'Rate limited (429)');
+      expect(CodePush.status.value, 'Rate limited (429) — retry pending');
 
       await advance(tester, const Duration(minutes: 1));
       expect(
@@ -947,6 +947,30 @@ void main() {
 
       await advance(tester, const Duration(hours: 2));
       expect(model.updateRequests, hasLength(2));
+    });
+
+    testWidgets(
+        'a rate-limited check about another configuration says nothing of '
+        'the session\'s pending retry, and leaves it alone', (tester) async {
+      model.patch = null;
+      await mountInsideAnEarlierWindow(tester);
+
+      await advance(tester, const Duration(minutes: 1));
+      await checkByHand(tester, channel: 'beta');
+      expect(model.outcomes, <String>['rate_limited', 'rate_limited']);
+      expect(CodePush.status.value, 'Rate limited');
+
+      // The session's retry comes when its own answer said, about its
+      // own channel.
+      await advance(tester, const Duration(minutes: 5));
+      expect(
+        model.outcomes,
+        <String>['rate_limited', 'rate_limited', 'no_patch'],
+      );
+      expect(
+        model.updateRequests.last.queryParameters['channel'],
+        'production',
+      );
     });
 
     testWidgets(
@@ -1002,7 +1026,7 @@ void main() {
     retrySurvives(
       'a check refused with a 429 that names no wait',
       const ModelReply(HttpStatus.tooManyRequests),
-      equals('Rate limited (429)'),
+      equals('Rate limited (429) — retry pending'),
     );
     retrySurvives(
       'a 200 that is not the server\'s',
@@ -1035,21 +1059,33 @@ void main() {
       expect(model.updateRequests, hasLength(3));
     });
 
-    testWidgets('whether: one with no usable wait leaves no retry pending',
-        (tester) async {
+    testWidgets(
+        'only when it names a wait the client can use: one that names '
+        'none leaves the pending retry where it is', (tester) async {
       model.patch = null;
       model.declineAllAdvertising = '60';
       await tester.pumpWidget(host(overlay(config: config)));
       await settle(tester);
       expect(CodePush.status.value, 'Rate limited — retrying in 60s');
 
+      // The same window, a moment later: declined again, and this time
+      // the answer says nothing the client can use about the wait.
       model.declineAllAdvertising = '';
       await resume(tester);
-      expect(CodePush.status.value, 'Rate limited');
+      expect(CodePush.status.value, 'Rate limited — retry pending');
+      expect(model.updateRequests, hasLength(2));
 
+      // The minute the first answer asked for is still what counts.
+      await advance(tester, const Duration(seconds: 59));
+      expect(model.updateRequests, hasLength(2));
+      await advance(tester, const Duration(seconds: 1));
+      expect(model.updateRequests, hasLength(3));
+
+      // That retry was declined without a usable wait as well, and now
+      // nothing is pending: the status says so, and nothing comes.
+      expect(CodePush.status.value, 'Rate limited');
       await advance(tester, const Duration(hours: 2));
-      expect(model.updateRequests, hasLength(2),
-          reason: 'the status says no retry is coming, and none comes');
+      expect(model.updateRequests, hasLength(3));
     });
 
     testWidgets('an answered check in the meantime takes the retry\'s place',

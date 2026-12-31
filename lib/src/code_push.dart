@@ -687,7 +687,9 @@ abstract final class CodePush {
 
   /// How many retries may follow one another without the server
   /// answering a check in between. A server that keeps declining is
-  /// left alone until the next regular check.
+  /// then left to the session's regular checks, and those arrange no
+  /// retry of their own: the count starts again only once a check about
+  /// the session's target is answered, or the session changes.
   static const int _maxRateLimitRetries = 3;
 
   /// Retries made since the server last answered a check about the
@@ -705,10 +707,14 @@ abstract final class CodePush {
   /// (see [_settledTarget]): when the server's latest answer was to it
   /// and the app has that answer, the check that was declined simply
   /// came too soon, and the session's next regular check asks again. At
-  /// most one retry is pending, and the most recent answer decides when
-  /// it is due — or that none is, when that answer advertises no wait
-  /// the client can use. (A request refused with a 429 is not such an
-  /// answer: the caller arms a retry for it only when none is pending.)
+  /// most one retry is pending, and the most recent answer that
+  /// advertises a wait the client can use decides when it is due. One
+  /// that advertises none says nothing about when to ask, so a retry
+  /// that is pending stays as it is: dropping it would leave the
+  /// session waiting for its next regular check on the strength of an
+  /// answer that asked for no such thing. (A request refused with a 429
+  /// is not the server's word on this device at all: the caller arms a
+  /// retry for it only when none is pending.)
   static Duration? _scheduleRateLimitRetry(
     _UpdateTarget target,
     Duration? advertised,
@@ -716,12 +722,12 @@ abstract final class CodePush {
     final session = _activeSession;
     if (session == null || session.target != target) return null;
     if (_settledTarget == target) return null;
+    if (advertised == null) return null;
+    if (_rateLimitRetriesUsed >= _maxRateLimitRetries) return null;
     // Whatever was pending was waiting on an earlier answer; this one
     // replaces it.
     _rateLimitRetryTimer?.cancel();
     _rateLimitRetryTimer = null;
-    if (advertised == null) return null;
-    if (_rateLimitRetriesUsed >= _maxRateLimitRetries) return null;
     final wait = advertised < _minRateLimitRetryDelay
         ? _minRateLimitRetryDelay
         : advertised;
@@ -741,6 +747,21 @@ abstract final class CodePush {
       ));
     });
     return wait;
+  }
+
+  /// What [status] reads for a declined check about [target]: [label],
+  /// then when the repeat it arranged is due ([wait]) — or, when it
+  /// arranged none but the live session's own repeat for this target is
+  /// still pending, that one is.
+  static String _declinedStatus(
+    String label,
+    _UpdateTarget target,
+    Duration? wait,
+  ) {
+    if (wait != null) return '$label — retrying in ${wait.inSeconds}s';
+    final pending =
+        _rateLimitRetryTimer != null && _activeSession?.target == target;
+    return pending ? '$label — retry pending' : label;
   }
 
   /// The server answered a check about [target] — an offer, or
@@ -977,9 +998,7 @@ abstract final class CodePush {
         // passed, rather than leave the question open until the next
         // periodic check.
         final wait = _scheduleRateLimitRetry(target, r.retryAfter);
-        status.value = wait == null
-            ? 'Rate limited'
-            : 'Rate limited — retrying in ${wait.inSeconds}s';
+        status.value = _declinedStatus('Rate limited', target, wait);
         return false;
       }
       if (r.statusCode == HttpStatus.tooManyRequests) {
@@ -995,9 +1014,7 @@ abstract final class CodePush {
         final wait = r.retryAfter == null || _rateLimitRetryTimer != null
             ? null
             : _scheduleRateLimitRetry(target, r.retryAfter);
-        status.value = wait == null
-            ? 'Rate limited (429)'
-            : 'Rate limited (429) — retrying in ${wait.inSeconds}s';
+        status.value = _declinedStatus('Rate limited (429)', target, wait);
         return false;
       }
       if (r.statusCode != 200) {

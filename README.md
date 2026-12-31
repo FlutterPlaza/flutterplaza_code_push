@@ -191,7 +191,9 @@ not had the server's answer for this configuration since it was started --
 typically on the first check after the app was reopened -- a running session
 (`CodePush.init` or the overlay) repeats the check automatically once the wait
 the server asked for has passed, and the status reads
-`Rate limited — retrying in 600s`. When the app already has that answer, the
+`Rate limited — retrying in 600s`. While that repeat is pending, a declined
+check that does not change when it is due reads `Rate limited — retry pending`.
+When the app already has that answer, the
 check simply came too soon: nothing is scheduled, and the session asks again at
 its next regular check. This holds across sessions: for an overlay that is
 mounted again a moment after the answer, the first check is told to wait and no
@@ -288,7 +290,8 @@ CodePush.status.addListener(() {
 Values include: `init`, `Checking server...`, `Downloading patch...`,
 `Patch active`, `No update (204)`, `Restart to apply`,
 `A check is already running`, `Rate limited`,
-`Rate limited — retrying in 600s`, `Rate limited (429)`, etc.
+`Rate limited — retrying in 600s`, `Rate limited — retry pending`,
+`Rate limited (429)`, etc.
 
 The patch-loaded value is exported as `CodePush.statusPatchActive` — compare
 against that constant rather than against a copy of the string.
