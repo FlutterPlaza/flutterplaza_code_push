@@ -179,8 +179,7 @@ void main() {
       expect(downloads, 1);
     });
 
-    test('a losing overlapped check writes its own reason to status',
-        () async {
+    test('a losing overlapped check writes its own reason to status', () async {
       // Contract: checkAndInstall leaves its reason in CodePush.status
       // before EVERY false return — including the single-flight early
       // return, which previously left the other check's in-flight state

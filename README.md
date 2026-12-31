@@ -130,9 +130,20 @@ What `init` does:
 3. Checks periodically at the configured interval
 4. Reports launch success after a 10-second grace period
 
+Checking when the app returns from the background is done by
+`CodePushOverlay`, not by `init`. Without the overlay, call
+`CodePush.checkAndInstall` from your own lifecycle observer for that.
+
 ### `CodePush.dispose()`
 
-Stops automatic update checking and cancels the launch timer.
+Stops automatic update checking and cancels the launch timer. A check that has
+already started is not interrupted by this call: it runs to completion --
+including downloading and installing a patch the server offers, without
+calling `onUpdateReady` -- unless a later `CodePush.init` (or a
+`CodePushOverlay` being mounted) asks for a different configuration, or sets
+`disableOnPlayStoreInstalls` and updates are not -- or not yet -- allowed for
+this install. `dispose` is therefore not a way to keep a patch that is already
+on its way from installing.
 
 ```dart
 CodePush.dispose();
@@ -140,8 +151,16 @@ CodePush.dispose();
 
 ### `CodePush.checkAndInstall()`
 
-Checks the server for updates, downloads, and installs if available. Returns
-`true` if a patch was installed.
+Runs one update check right away, on top of the checks `CodePushOverlay` or
+`CodePush.init` make on their own -- from a "Check for updates" button, say,
+or when the app returns from the background if you use `CodePush.init`
+without the overlay. It asks the server, downloads and installs a patch if
+there is one, and returns `true` if a patch was installed.
+
+It does not start the update cycle. Without `CodePushOverlay` or
+`CodePush.init` there are no automatic checks and no crash protection (see
+[Crash Protection](#crash-protection)), and on iOS an installed patch is not
+applied again the next time the app is launched.
 
 ```dart
 final installed = await CodePush.checkAndInstall(
@@ -159,11 +178,30 @@ On iOS, bytecode patches are loaded live without a restart. On Android and
 desktop, `onUpdateReady` is called so you can prompt the user to restart.
 
 `onUpdateReady` can also fire on a `false` return: when a patch installed
-earlier in this session still awaits its restart, the first call (per
+earlier in this app run still awaits its restart, the first call (per `init`
 session) that passes a callback and finds it already installed is told an
-update awaits — so a check that raced another one does not lose the
+update awaits — so a session that starts after the install still gets the
 prompt. One announcement per session; widgets with several listeners
 should observe `CodePush.status` / `CodePush.moduleResult` instead.
+
+If the server reports that this device checked too recently, or the request is
+refused with a 429, the call returns `false` with a `Rate limited` status
+(`Rate limited (429)` for the refusal). That is not "no update". When the app has
+not had the server's answer for this configuration since it was started --
+typically on the first check after the app was reopened -- a running session
+(`CodePush.init` or the overlay) repeats the check automatically once the wait
+the server asked for has passed, and the status reads
+`Rate limited — retrying in 600s`. While that repeat is pending, a declined
+check about the same configuration that does not change when it is due ends in
+`— retry pending` instead (`Rate limited — retry pending`, or
+`Rate limited (429) — retry pending` for a refusal). When the app already has
+that answer, the
+check simply came too soon: nothing is scheduled, and the session asks again at
+its next regular check. This holds across sessions: for an overlay that is
+mounted again a moment after the answer, the first check is told to wait and no
+repeat is scheduled. A check that reached the server and came back with an
+error, or not at all, leaves the app without the latest answer -- the server
+may have given one -- so the repeat is scheduled then too.
 
 ### `CodePush.checkForUpdate()`
 
@@ -253,7 +291,9 @@ CodePush.status.addListener(() {
 
 Values include: `init`, `Checking server...`, `Downloading patch...`,
 `Patch active`, `No update (204)`, `Restart to apply`,
-`A check is already running`, etc.
+`A check is already running`, `Rate limited`,
+`Rate limited — retrying in 600s`, `Rate limited — retry pending`,
+`Rate limited (429)`, etc.
 
 The patch-loaded value is exported as `CodePush.statusPatchActive` — compare
 against that constant rather than against a copy of the string.
@@ -345,13 +385,23 @@ context has no `Navigator`/`Overlay` ancestor — drive dialogs and routes from 
 `navigatorKey` on your `MaterialApp` (or a context inside the app), not the
 builder's context.
 
-Note: `CodePushOverlay` calls `CodePush.init` itself in its `initState`.
-Calling `CodePush.init(...)` in `main()` as well — even without an
-`onUpdateReady:` — starts a second check cycle that races the overlay's and
-usually installs the first patch with no banner that session. **Pass `config:`
-to the overlay and don't call `CodePush.init` in `main()`.** To own the update
-lifecycle instead, call `CodePush.init` / `CodePush.checkAndInstall` directly
-instead of using the overlay.
+Note: `CodePushOverlay` calls `CodePush.init` itself in its `initState`, so
+passing `config:` to the overlay is all the setup an app needs. Calling
+`CodePush.init(...)` in `main()` as well is supported: the overlay takes over
+from that session — including, when both use the same configuration, a check
+it still has in flight — and the banner appears for the patch that check
+installs. An `onUpdateReady` passed to that `init` is called only for an
+install that completes before the overlay mounts; from then on the banner is
+the prompt, so show your own from `bannerBuilder`.
+
+Mount one `CodePushOverlay`, at the root of the app. Each overlay starts the
+update cycle when it mounts and ends it when it unmounts, so of two mounted at
+the same time -- one per route, say -- the one that stays is left without its
+periodic checks once the other goes.
+
+To run the update cycle without the overlay, call `CodePush.init` and prompt
+for the restart from its `onUpdateReady`. `CodePush.checkAndInstall` adds one
+check on top of either; on its own it does not start the cycle.
 
 ### `CodePushConfig`
 
@@ -424,14 +474,15 @@ bricking your app. Here is how it works:
    in a row, the patch is automatically removed on the next launch, reverting
    the app to its base release.
 
-This works on all platforms:
+This works on all platforms and needs no configuration, but it is part of the
+update cycle: it runs when your app uses `CodePushOverlay` or calls
+`CodePush.init`.
 
-- **Android and Desktop** -- The engine handles crash protection natively in C++.
-- **iOS** -- Crash protection runs in Dart (the engine's native updater is
-  disabled on iOS due to Apple Clang LTO constraints).
-
-No configuration is needed. Crash protection is always active when a patch is
-installed.
+An app that does neither -- one that only calls `CodePush.checkAndInstall`,
+for example -- is not covered. No launch is ever marked as successful, so the
+rule above counts every launch as a failed one: on Android and desktop a patch
+is removed after three launches even when it is healthy. On iOS launches are
+not counted at all, and a patch runs only in the launch that downloaded it.
 
 ## Security
 
