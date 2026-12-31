@@ -226,13 +226,16 @@ final installed = await CodePush.checkAndInstall(
   releaseVersion: '1.0.0+1',
   channel: 'production',
   onUpdateReady: () {
-    // Prompt user to restart (Android/Desktop only).
+    // Prompt user to restart.
   },
 );
 ```
 
-On iOS, bytecode patches are loaded live without a restart. On Android and
-desktop, `onUpdateReady` is called so you can prompt the user to restart.
+On iOS, the first patch of an app run is loaded live without a restart. A
+patch that arrives later in the same run — while one is running, or after one
+failed to load — is saved for the next launch, and `onUpdateReady` is called
+for it. On Android and desktop, `onUpdateReady` is called for every patch, so
+you can prompt the user to restart.
 
 `onUpdateReady` can also fire on a `false` return: when a patch installed
 earlier in this app run still awaits its restart, the first call (per `init`
@@ -452,11 +455,12 @@ CodePushOverlay(
 ```
 
 The builder is the "patch ready" signal on the **Android/desktop** path. On
-**iOS** a freshly downloaded patch is applied to the running VM without a
+**iOS** the first patch of an app run is applied to the running VM without a
 restart, so the builder is not invoked for it — on iOS the banner appears only
-when a different patch arrives while one is already loaded, or when a resident
-patch is re-offered after a rollback reverted the app-facing content. For an
-app-facing iOS patch signal, listen to `CodePush.moduleResult` (a level — it
+when a patch arrives later in the same run (while one is loaded, or after one
+failed to load), or when a resident patch is re-offered after a rollback
+reverted the app-facing content. For an app-facing iOS patch signal, listen to
+`CodePush.moduleResult` (a level — it
 survives the overlay re-keying its subtree when a patch loads; `null` for a
 patch with no return value and after a revert to baseline, so it signals
 content, not merely "a patch is active"). Don't latch on `CodePush.status` from a widget under the overlay
@@ -571,7 +575,8 @@ An app that does neither -- one that only calls `CodePush.checkAndInstall`,
 for example -- is not covered. No launch is ever marked as successful, so the
 rule above counts every launch as a failed one: on Android and desktop a patch
 is removed after three launches even when it is healthy. On iOS launches are
-not counted at all, and a patch runs only in the launch that downloaded it.
+not counted at all, a patch runs only in the launch that downloaded it, and
+one that was saved for the next launch does not run at all.
 
 ## Security
 
@@ -650,8 +655,10 @@ declares it, leave it in place.
 | Desktop  | ELF        | Yes              | No          |
 
 - **iOS**: Bytecode patches are loaded as data modules at runtime. The app does
-  not need to restart. Listen to `CodePush.moduleResult` for any patch payload;
-  `CodePushPatchBuilder` is a convenience wrapper for *string* payloads only.
+  not need to restart for the first patch of a run; one that arrives later in
+  the same run applies at the next launch. Listen to `CodePush.moduleResult`
+  for any patch payload; `CodePushPatchBuilder` is a convenience wrapper for
+  *string* payloads only.
 - **Android and Desktop**: ELF patches are written to disk and loaded by the
   engine on the next cold restart. The `onUpdateReady` callback (or the overlay
   banner) lets you prompt the user to restart.
