@@ -31,6 +31,9 @@
   until the device has said where the app was installed from, so on a device
   that never answers, a build from another store gets no updates while the
   option is set.
+- Android: a patch installed right after another patch was removed -- by crash
+  protection or `CodePush.rollback()` -- is no longer mistaken for the removed
+  one and skipped.
 - `CodePushOverlay.bannerBuilder`: return a widget to show no banner
   (`const SizedBox.shrink()`) — it never accepted `null`. Keep side effects out
   of the builder; wire the handed `onRestart`/`onDismiss` to your UI instead.
