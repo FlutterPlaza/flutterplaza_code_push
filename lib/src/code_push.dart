@@ -1614,9 +1614,12 @@ abstract final class CodePush {
           // a check made by hand can get here before the startup load,
           // and a patch kept for a later compatible engine stays on
           // disk unloaded — and writing over it would leave the device
-          // on the baseline at the next cold start. Marked, so that it
-          // is not fetched again at every check, and reported once.
-          // The run's one load is not used up.
+          // on the baseline at the next cold start. Marked and reported,
+          // so that a device with nothing to load does not fetch it
+          // again at every check. (A load that then succeeds clears the
+          // mark; from there on the container is handled as it is
+          // whenever a patch is running.) The run's one load is not
+          // used up.
           if (patchDir != null) {
             _markRolledBack(patchDir, patchId, offerHash);
           }
