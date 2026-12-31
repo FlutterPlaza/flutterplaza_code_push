@@ -32,6 +32,10 @@
   README.
 - `checkForUpdate` throws on engines without code push; use `hasCodePushEngine`
   to detect support without catching.
+- Deprecates `CodePush.checkForUpdate`, `checkForUpdatePeriodically`,
+  `downloadAndApply`, `patchCount` and `cleanupOldPatches`: code that uses them
+  now gets an analyzer notice. To check for and install updates, use
+  `CodePush.init`, `CodePushOverlay` or `CodePush.checkAndInstall`.
 
 ## 0.1.11
 
