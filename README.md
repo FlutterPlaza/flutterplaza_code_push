@@ -477,8 +477,10 @@ includes it when it generates the privacy report for an archive of your app
 (Organizer → *Generate Privacy Report*). It declares:
 
 - **Required-reason API** -- file timestamps, reason `C617.1`. At launch the
-  plugin compares the modification date of a downloaded patch with that of the
-  installed app; both files are inside the app's own container.
+  plugin reads the modification dates of three files in the app's own
+  containers -- two in the app bundle, and a downloaded patch in the app's
+  Documents directory -- to tell whether the patch predates the installed
+  build.
 - **Tracking** -- none, and no tracking domains.
 - **Data collected**, declared as not linked to the user and not used for
   tracking:
@@ -489,8 +491,15 @@ includes it when it generates the privacy report for an archive of your app
 
 The manifest describes this SDK only. Combine it with what your own code and
 your other SDKs collect when you fill in your app's privacy details in App
-Store Connect. If your app's own manifest already declares the file-timestamp
-reason, keeping it there is harmless.
+Store Connect.
+
+If your app links its pods statically (`use_frameworks! :linkage => :static`,
+or no `use_frameworks!`), the plugin's code is linked into your app's own
+executable, and App Store Connect may not match it to the plugin's manifest.
+In that case, or whenever an upload still reports the file-timestamp category
+for your app, add `NSPrivacyAccessedAPICategoryFileTimestamp` with reason
+`C617.1` to your app's own `PrivacyInfo.xcprivacy`. If your app already
+declares it, leave it in place.
 
 ## Platform Behavior
 
