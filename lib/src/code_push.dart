@@ -699,7 +699,8 @@ abstract final class CodePush {
   /// The server declined a check about [target] as rate-limited,
   /// advertising [advertised] as the wait. Arranges for the check to be
   /// made again once that wait has passed, and returns the wait to
-  /// report — or null when no retry is pending as a result.
+  /// report — or null when this answer arranged no retry (one arranged
+  /// earlier may still be pending; see below).
   ///
   /// Only the live session retries, once its update flow is running,
   /// and only for its own target: a retry is a check the session would
@@ -3634,7 +3635,8 @@ String? _firstHeaderValue(HttpClientResponse response, String name) {
 /// Reads a `Retry-After` given as a whole number of seconds. Anything
 /// else — a date, a negative or non-numeric value, a wait longer than
 /// the client is prepared to schedule — is "no usable delay": the
-/// caller then schedules nothing and the periodic check stands in.
+/// caller then schedules nothing. A retry that is already pending
+/// stands in; with none, the session's next regular check does.
 ///
 /// The length bound keeps the arithmetic far from overflow whatever the
 /// header holds.
