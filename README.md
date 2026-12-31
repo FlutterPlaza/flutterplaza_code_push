@@ -29,7 +29,7 @@ installs, set `disableOnPlayStoreInstalls: true` when initializing the SDK
 -- the app then updates only through the store on Play-installed devices,
 while other channels keep code push. See
 [Leaving Play Store installs to the store](#leaving-play-store-installs-to-the-store)
-for what the setting covers.
+for what the setting covers and what it costs.
 
 ## Features
 
@@ -152,14 +152,25 @@ CodePush.init(
 
 On such a build the SDK makes no update check -- not at launch, not
 periodically, not when the app returns from the background, and not when you
-call `CodePush.checkAndInstall` yourself. It downloads and installs nothing on
-its own, a patch that was installed earlier is removed (the app runs without
-it from its next launch), and `CodePush.status` starts with
+call `CodePush.checkAndInstall` yourself. It downloads and installs nothing,
+`CodePush.installPatch` included, and it sends nothing to the update server.
+A patch that was installed earlier is removed (the app runs without it from
+its next launch), and `CodePush.status` starts with
 `OTA off (store-installed build)`. Builds installed any other way -- from
 another store, or from an APK installed directly or pushed by a
-device-management tool -- and builds for other platforms are not affected. An
-app delivered through managed Google Play is installed by the Play Store, and
-is affected.
+device-management tool -- keep code push, and builds for other platforms are
+not affected. An app delivered through managed Google Play is installed by the
+Play Store, and is affected.
+
+**What it costs.** To know where the app was installed from, the SDK asks the
+device, and until the device has answered, updates are off for that build too:
+nothing is checked, downloaded, installed or sent, and `CodePush.status`
+starts with `OTA off (install source unknown)`. A patch that is already
+installed stays where it is in the meantime, and the app keeps running it --
+on a Play Store install too, until the device has answered. The answer
+normally comes at once. On a device that answers late, updates start late. On
+a device that never answers, a build that was *not* installed from the Play
+Store gets no updates at all for as long as the setting is on.
 
 - Once `CodePush.init` or a `CodePushOverlay` has been given
   `disableOnPlayStoreInstalls: true`, the setting holds until the app is
@@ -170,22 +181,35 @@ is affected.
   overlay is mounted again.
 - An app that calls only `CodePush.checkAndInstall`, with neither of the two,
   has not set it.
-- `CodePush.installPatch` is not covered by the setting: it installs the patch
-  you give it. On a Play Store install that patch is removed again, like any
-  other, the next time `CodePush.init` runs or a `CodePushOverlay` is mounted
-  while the setting holds. It can be removed sooner: an update check that is
-  the first in this run of the app to learn that the build came from the Play
-  Store removes the patch it finds.
-- The SDK asks the device where the app was installed from, and no check goes
-  out while it waits for the answer. The device is given two seconds each time
-  it is asked. If it has not answered by then, or cannot say, the build is
-  treated that time as not installed from the Play Store, and updates stay on.
-  An answer that arrives later still counts: no check goes out from then on,
-  and a patch installed in the meantime is removed at the next check that
-  comes due.
-- When a patch is removed -- by this setting, or by crash protection on an
-  earlier launch -- the removal may still be reported to the update server:
-  once, the next time the SDK is started.
+- `CodePush.installPatch` installs nothing on a Play Store install, or while
+  the device has not said where the app was installed from: it throws a
+  `CodePushException`. A patch that is on the device all the same -- one
+  installed before the setting was given, say -- is removed as soon as the SDK
+  learns that the build came from the Play Store.
+- The device is given two seconds each time it is asked: when a session
+  starts, at every update check and at every `CodePush.installPatch`. A device
+  that has no installer on record for the app -- an APK installed directly, for
+  example -- has answered: that is not the Play Store. An answer that arrives
+  after the two seconds counts from the moment it arrives. If it is "the Play
+  Store", an installed patch is removed and nothing is checked from then on.
+  If it is anything else, updates are on from then. A session that is running
+  -- a `CodePushOverlay` that is mounted, or a `CodePush.init` that
+  `CodePush.dispose()` has not ended -- makes the update check that was held
+  back; with no session running, the next check you make goes out.
+- When crash protection has removed a patch, the next launch normally reports
+  that to the update server. Once the device has said that the app was
+  installed from the Play Store, it is not reported -- not in that run of the
+  app and not later, by this version of the app or another: the SDK drops its
+  record of the removal. While the device has not said where the app was
+  installed from, the report is held back. It is sent once the device says
+  that this is not a Play Store install -- by the running session when the
+  answer arrives late, otherwise at a later launch -- or by a version of the
+  app that no longer has the setting. A patch that the setting itself removes
+  is not reported at all.
+- The deprecated `CodePush.checkForUpdate`,
+  `CodePush.checkForUpdatePeriodically` and `CodePush.downloadAndApply` are
+  not held back by the setting: on current engines they contact nothing (see
+  [Deprecated calls](#deprecated-calls)).
 
 ### `CodePush.dispose()`
 
@@ -194,7 +218,8 @@ already started is not interrupted by this call: it runs to completion --
 including downloading and installing a patch the server offers, without
 calling `onUpdateReady` -- unless a later `CodePush.init` (or a
 `CodePushOverlay` being mounted) asks for a different configuration, or sets
-`disableOnPlayStoreInstalls` on a build installed from the Play Store.
+`disableOnPlayStoreInstalls` on a build that was installed from the Play
+Store, or whose device has not said where it was installed from.
 `dispose` is therefore not a way to keep a patch that is already on its way
 from installing.
 
@@ -215,8 +240,9 @@ It does not start the update cycle. Without `CodePushOverlay` or
 [Crash Protection](#crash-protection)), and on iOS an installed patch is not
 applied again the next time the app is launched.
 
-On a Play Store install it does nothing once `disableOnPlayStoreInstalls` is
-set: it returns `false` and sends nothing (see
+Once `disableOnPlayStoreInstalls` is set it does nothing on a Play Store
+install, or while the device has not said where the app was installed from: it
+returns `false` and sends nothing (see
 [Leaving Play Store installs to the store](#leaving-play-store-installs-to-the-store)).
 
 ```dart
@@ -295,8 +321,9 @@ await CodePush.installPatch(patchBytes);
 The engine verifies patch integrity (SHA-256 hash, optional RSA signature)
 before installing. The patch takes effect on the next cold restart.
 
-`disableOnPlayStoreInstalls` does not cover this call: it installs the patch
-you give it on a build installed from the Play Store too (see
+Once `disableOnPlayStoreInstalls` is set, this call installs nothing on a Play
+Store install, or while the device has not said where the app was installed
+from: it throws a `CodePushException` (see
 [Leaving Play Store installs to the store](#leaving-play-store-installs-to-the-store)).
 
 ### `CodePush.rollback()`
@@ -366,7 +393,7 @@ Values include: `init`, `Checking server...`, `Downloading patch...`,
 `A check is already running`, `Rate limited`,
 `Rate limited — retrying in 600s`, `Rate limited — retry pending`,
 `Rate limited (429)`, `OTA off (store-installed build)`,
-`Check superseded by a newer init`, etc.
+`OTA off (install source unknown)`, `Check superseded by a newer init`, etc.
 
 The patch-loaded value is exported as `CodePush.statusPatchActive` — compare
 against that constant rather than against a copy of the string.
@@ -505,7 +532,7 @@ Configuration object for `CodePushOverlay`.
 | `releaseVersion` | `String` | required | The current release version (e.g. `1.0.0+1`) |
 | `checkInterval` | `Duration` | 4 hours | How often to check for updates |
 | `channel` | `String` | `production` | The update channel |
-| `disableOnPlayStoreInstalls` | `bool` | `false` | When true, over-the-air updates are disabled on devices where the app was installed from the Play Store; other install channels keep code push. Covers every update check, including your own `CodePush.checkAndInstall` calls, and once set holds until the app is restarted. |
+| `disableOnPlayStoreInstalls` | `bool` | `false` | When true, over-the-air updates are off on devices where the app was installed from the Play Store: nothing is checked, installed or sent, also not by your own `CodePush.checkAndInstall` and `CodePush.installPatch` calls. Other install channels keep code push. Updates are also off until the device has said where the app was installed from -- on a device that never answers, for as long as the setting is on. Once set, it holds until the app is restarted. |
 
 ### `CodePushPatchBuilder`
 

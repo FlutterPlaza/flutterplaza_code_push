@@ -56,11 +56,24 @@ class FlutterplazaCodePushPlugin : FlutterPlugin, MethodChannel.MethodCallHandle
         // stall the main thread during startup.
         val handler = Handler(Looper.getMainLooper())
         Thread {
-          val installer = installerSource()
+          val lookup = runCatching { installerSource() }
           handler.post {
             if (!attached) return@post
             try {
-              result.success(installer)
+              lookup.fold(
+                onSuccess = { installer -> result.success(installer) },
+                onFailure = { failure ->
+                  // A lookup that failed is not an answer. The Dart side
+                  // treats any error from this method as "the device did
+                  // not say", which is different from "no installer".
+                  result.error(
+                    "installer_unavailable",
+                    "Could not read the install source " +
+                      "(${failure.javaClass.simpleName})",
+                    null,
+                  )
+                },
+              )
             } catch (_: Exception) {
               // Messenger torn down; the Dart side times out on its own.
             }
@@ -73,19 +86,24 @@ class FlutterplazaCodePushPlugin : FlutterPlugin, MethodChannel.MethodCallHandle
 
   /**
    * Package name of the installer that placed this app (for example
-   * "com.android.vending" for the Play Store), or null when unknown or
-   * sideloaded. Lets the Dart side honor a developer's choice to keep
-   * OTA updates off for store-installed builds.
+   * "com.android.vending" for the Play Store), or null when the system has
+   * no installer on record (a sideloaded or adb-installed build). Lets the
+   * Dart side honor a developer's choice to keep OTA updates off for
+   * store-installed builds.
+   *
+   * Throws when the lookup itself fails. The caller reports that as an
+   * error instead of null: "could not find out" must not read as
+   * "no installer".
    */
-  private fun installerSource(): String? = runCatching {
+  private fun installerSource(): String? {
     val pm = context.packageManager
-    if (Build.VERSION.SDK_INT >= 30) {
+    return if (Build.VERSION.SDK_INT >= 30) {
       pm.getInstallSourceInfo(context.packageName).installingPackageName
     } else {
       @Suppress("DEPRECATION")
       pm.getInstallerPackageName(context.packageName)
     }
-  }.getOrNull()
+  }
 
   /**
    * SHA-256 (lowercase hex) of lib/<abi>/libapp.so as packaged in the
