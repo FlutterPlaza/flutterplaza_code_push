@@ -470,6 +470,28 @@ When a public key is configured, patches without a valid signature are rejected.
 When no public key is configured, signature verification is skipped (SHA-256
 hash verification still applies).
 
+## iOS privacy manifest
+
+The iOS plugin ships a privacy manifest (`PrivacyInfo.xcprivacy`). Xcode
+includes it when it generates the privacy report for an archive of your app
+(Organizer → *Generate Privacy Report*). It declares:
+
+- **Required-reason API** -- file timestamps, reason `C617.1`. At launch the
+  plugin compares the modification date of a downloaded patch with that of the
+  installed app; both files are inside the app's own container.
+- **Tracking** -- none, and no tracking domains.
+- **Data collected**, declared as not linked to the user and not used for
+  tracking:
+  - *Device ID* -- a random identifier, created once per installation and sent
+    with update checks (purposes: app functionality, analytics).
+  - *Other diagnostic data* -- reports about a patch that failed to load, did
+    not match the app, or was removed (purpose: app functionality).
+
+The manifest describes this SDK only. Combine it with what your own code and
+your other SDKs collect when you fill in your app's privacy details in App
+Store Connect. If your app's own manifest already declares the file-timestamp
+reason, keeping it there is harmless.
+
 ## Platform Behavior
 
 | Platform | Patch Type | Restart Required | Live Reload |
