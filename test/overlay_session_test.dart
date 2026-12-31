@@ -552,39 +552,52 @@ void main() {
       await settle(tester);
 
       expect(model.updateRequests, isEmpty);
-      expect(CodePush.status.value, 'Check superseded by a newer init');
+      expect(CodePush.status.value, startsWith('OTA off'),
+          reason: 'the check that stopped leaves the reason it stopped for');
     });
 
-    testWidgets(
-        'by a session still deciding whether updates are allowed for this '
-        'install: its request is not sent, and the new session asks as soon '
-        'as it has decided', (tester) async {
-      final appLibHash = Completer<String?>();
-      final installer = Completer<String?>();
-      answerPlatform(
-        appLibHash: appLibHash.future,
-        installer: installer.future,
-      );
-      initInMain();
-      await settle(tester);
+    for (final installedFrom in <String>['com.android.vending', 'adb']) {
+      final store = installedFrom == 'com.android.vending';
+      testWidgets(
+          'by a session still finding out where the app was installed from: '
+          'its request waits for the answer, and is '
+          '${store ? 'not sent on a store install' : 'sent on any other'}',
+          (tester) async {
+        final appLibHash = Completer<String?>();
+        final installer = Completer<String?>();
+        answerPlatform(
+          appLibHash: appLibHash.future,
+          installer: installer.future,
+        );
+        initInMain();
+        await settle(tester);
 
-      // Same configuration, with updates left to the store on store
-      // installs — and the installer lookup takes its time.
-      initInMain(storeOnly: true);
-      await settle(tester);
+        // Same configuration, with updates left to the store on store
+        // installs — and the installer lookup takes its time.
+        initInMain(storeOnly: true);
+        await settle(tester);
 
-      appLibHash.complete('0' * 64);
-      await settle(tester);
-      expect(model.updateRequests, isEmpty);
-      expect(CodePush.status.value, 'Check superseded by a newer init');
+        appLibHash.complete('0' * 64);
+        await settle(tester);
+        expect(model.updateRequests, isEmpty);
+        expect(CodePush.status.value, 'Checking server...');
 
-      // Not a store install: the device's turn is still there for the new
-      // session's own first check.
-      installer.complete('adb');
-      await settle(tester);
-      expect(summary(), 'updates=1 outcomes=[offer] downloads=1 installs=1');
-      CodePush.dispose();
-    });
+        installer.complete(installedFrom);
+        await settle(tester);
+        if (store) {
+          expect(model.updateRequests, isEmpty);
+          expect(CodePush.status.value, startsWith('OTA off'));
+        } else {
+          // The check carries on for the new session, whose own first
+          // check finds it asking and leaves it to it.
+          expect(
+            summary(),
+            'updates=1 outcomes=[offer] downloads=1 installs=1',
+          );
+        }
+        CodePush.dispose();
+      });
+    }
   });
 
   group('a check whose session ends before it has asked the server', () {
@@ -657,8 +670,8 @@ void main() {
 
   group('an install that lands after the session changed', () {
     testWidgets(
-        'is not announced to a session that keeps updates off for this '
-        'install', (tester) async {
+        'is removed again, and announced to nobody, when the new session '
+        'keeps updates off for this install', (tester) async {
       answerPlatform(installer: 'com.android.vending');
       engine.holdInstall = Completer<void>();
       var storeOnlyReady = 0;
@@ -671,12 +684,27 @@ void main() {
 
       initInMain(storeOnly: true, onUpdateReady: () => storeOnlyReady++);
       await settle(tester);
-      expect(CodePush.status.value, startsWith('OTA off'));
+      expect(CodePush.status.value, 'OTA off (store-installed build)');
+      expect(engine.rollbacks, 1,
+          reason: 'the session found nothing to remove');
 
       engine.holdInstall!.complete();
       await settle(tester);
 
       expect(engine.installs, 1);
+      expect(engine.rollbacks, 2);
+      expect(File('${patchDir.path}/patch.vmcode').existsSync(), isFalse,
+          reason: 'left in place, the patch would run at the next launch');
+      expect(
+        File('${patchDir.path}/installed_patch_identity.json').existsSync(),
+        isFalse,
+        reason: 'nothing stays on record as installed',
+      );
+      expect(CodePush.isRestartPending, isFalse);
+      expect(
+        CodePush.status.value,
+        'OTA off (store-installed build) — patch removed',
+      );
       expect(storeOnlyReady, 0);
       CodePush.dispose();
     });

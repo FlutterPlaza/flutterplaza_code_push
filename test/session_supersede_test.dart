@@ -299,7 +299,14 @@ void main() {
       });
       model.holdUpdates = Completer<void>();
 
-      startSession();
+      // A check of the app's own, so that this test can tell when it has
+      // ended: on the wire before the store-only session starts.
+      bool? ended;
+      unawaited(CodePush.checkAndInstall(
+        serverUrl: server.url,
+        appId: 'app',
+        releaseVersion: '1.0.0+1',
+      ).then((installed) => ended = installed));
       expect(await waitFor(() => model.updateRequests.length == 1), isTrue);
 
       startSession(storeOnly: true);
@@ -310,16 +317,16 @@ void main() {
       );
 
       model.holdUpdates!.complete();
-      await waitFor(
-        () =>
-            engine.installs > 0 ||
-            statuses.contains('Check superseded by a newer init'),
-      );
-      await settle();
+      expect(await waitFor(() => ended != null), isTrue,
+          reason: 'the check must end once the server has answered');
 
+      // The check has ended: what it did is all there is to see.
+      expect(ended, isFalse);
       expect(summary(), 'updates=1 outcomes=[offer] downloads=0 installs=0',
-          reason: 'updates are off for this install: the earlier '
-              'session\'s check must not deliver a patch');
+          reason: 'updates are off for this install: the check that was '
+              'on the wire must not deliver a patch');
+      expect(CodePush.status.value, startsWith('OTA off'),
+          reason: 'the check that stopped leaves the reason it stopped for');
     });
 
     test(

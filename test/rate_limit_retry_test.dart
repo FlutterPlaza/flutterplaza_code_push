@@ -416,8 +416,9 @@ void main() {
     });
 
     testWidgets(
-        'nor does one dropped with a check about the session\'s own '
-        'configuration', (tester) async {
+        'nor does one held back with a check about the session\'s own '
+        'configuration, while a newer session finds out where the app was '
+        'installed from', (tester) async {
       model.patch = null;
       initInMain();
       await settle(tester);
@@ -434,14 +435,15 @@ void main() {
       await tester.pumpWidget(host(overlay(config: storeOnlyConfig)));
       await settle(tester);
 
+      // The reply is in, and waits for the device's answer.
       model.holdUpdates!.complete();
       await settle(tester);
       expect(model.outcomes, <String>['no_patch', 'rate_limited']);
-      expect(CodePush.status.value, 'Check superseded by a newer init');
+      expect(CodePush.status.value, 'Checking server...');
 
-      // Not a store install: the overlay's first check is told to wait
-      // too. What was dropped was no answer, and the one the session
-      // before it got is three minutes old.
+      // Not a store install: the reply counts, and the overlay's first
+      // check is told to wait too. Neither reopens anything: the answer
+      // the session before it got is three minutes old.
       installer.complete('adb');
       await settle(tester);
       expect(
@@ -453,6 +455,66 @@ void main() {
       await advance(tester, const Duration(minutes: 30));
       expect(model.updateRequests, hasLength(3));
     });
+
+    // A check that is running when a session with updates left to the
+    // store on store installs takes over waits for the device to say where
+    // the app was installed from. What it has from the server waits with
+    // it — on the wire still, or already being downloaded — and is used
+    // when this is not a store install: the session has its answer.
+    for (final downloading in <bool>[false, true]) {
+      testWidgets(
+          'nor is an offer held back '
+          '${downloading ? 'mid-download' : 'as it arrived'} while a newer '
+          'session finds out where the app was installed from: it is '
+          'installed, once', (tester) async {
+        // The session gets its answer: nothing published.
+        model.patch = null;
+        initInMain();
+        await settle(tester);
+        expect(model.outcomes, <String>['no_patch']);
+
+        // The window passes and a patch is published. A check by hand is
+        // answered with the offer — and uses the device's turn.
+        await advance(tester, const Duration(minutes: 11));
+        model.patch = utf8.encode('published-later');
+        final hold = Completer<void>();
+        if (downloading) {
+          model.holdPatch = hold;
+        } else {
+          model.holdUpdates = hold;
+        }
+        await checkByHand(tester);
+        expect(model.outcomes, <String>['no_patch', 'offer']);
+        expect(model.patchRequests, downloading ? 1 : 0);
+
+        // The overlay mounts with updates left to the store on store
+        // installs, and the installer lookup takes its time.
+        final installer = Completer<String?>();
+        answerInstallerLookup(installer.future);
+        await tester.pumpWidget(host(overlay(config: storeOnlyConfig)));
+        await settle(tester);
+
+        hold.complete();
+        await settle(tester);
+        expect(engine.installs, 0, reason: 'not before the device answers');
+
+        // Not a store install: the check carries on for the overlay's
+        // session, whose own first check leaves it to it.
+        installer.complete('adb');
+        await settle(tester);
+        expect(
+          summary(),
+          'updates=2 outcomes=[no_patch, offer] downloads=1 installs=1',
+        );
+        expect(find.text(banner), findsOneWidget);
+
+        await advance(tester, const Duration(minutes: 30));
+        expect(
+          summary(),
+          'updates=2 outcomes=[no_patch, offer] downloads=1 installs=1',
+        );
+      });
+    }
 
     testWidgets(
         'a check that could not connect in the meantime: the server never '
@@ -642,65 +704,6 @@ void main() {
       );
       expect(find.text(banner), findsOneWidget);
     });
-
-    // A check is dropped when a session that has yet to decide whether
-    // updates are allowed for this install takes over. What it had from
-    // the server is dropped with it — on the wire still, or already being
-    // downloaded.
-    for (final downloading in <bool>[false, true]) {
-      testWidgets(
-          'it was dropped ${downloading ? 'mid-download' : 'as it arrived'} '
-          'for a session still deciding whether updates are allowed',
-          (tester) async {
-        // The session gets its answer: nothing published.
-        model.patch = null;
-        initInMain();
-        await settle(tester);
-        expect(model.outcomes, <String>['no_patch']);
-
-        // The window passes and a patch is published. A check by hand is
-        // answered with the offer — and uses the device's turn.
-        await advance(tester, const Duration(minutes: 11));
-        model.patch = utf8.encode('published-later');
-        final hold = Completer<void>();
-        if (downloading) {
-          model.holdPatch = hold;
-        } else {
-          model.holdUpdates = hold;
-        }
-        await checkByHand(tester);
-        expect(model.outcomes, <String>['no_patch', 'offer']);
-        expect(model.patchRequests, downloading ? 1 : 0);
-
-        // The overlay mounts with updates left to the store on store
-        // installs, and the installer lookup takes its time.
-        final installer = Completer<String?>();
-        answerInstallerLookup(installer.future);
-        await tester.pumpWidget(host(overlay(config: storeOnlyConfig)));
-        await settle(tester);
-
-        hold.complete();
-        await settle(tester);
-        expect(CodePush.status.value, 'Check superseded by a newer init');
-        expect(engine.installs, 0);
-
-        // Not a store install: updates are on, and the overlay's first
-        // check is told to wait. The answer the device's turn went to
-        // was dropped, so the wait is worth sitting out.
-        installer.complete('adb');
-        await settle(tester);
-        expect(model.outcomes, <String>['no_patch', 'offer', 'rate_limited']);
-        expect(CodePush.status.value, 'Rate limited — retrying in 600s');
-
-        await advance(tester, const Duration(minutes: 10));
-        expect(
-          summary(),
-          'updates=4 outcomes=[no_patch, offer, rate_limited, offer] '
-          'downloads=${downloading ? 2 : 1} installs=1',
-        );
-        expect(find.text(banner), findsOneWidget);
-      });
-    }
   });
 
   group('the retry belongs to the session that is running', () {
