@@ -470,6 +470,37 @@ When a public key is configured, patches without a valid signature are rejected.
 When no public key is configured, signature verification is skipped (SHA-256
 hash verification still applies).
 
+## iOS privacy manifest
+
+The iOS plugin ships a privacy manifest (`PrivacyInfo.xcprivacy`). Xcode
+includes it when it generates the privacy report for an archive of your app
+(Organizer → *Generate Privacy Report*). It declares:
+
+- **Required-reason API** -- file timestamps, reason `C617.1`. At launch the
+  plugin reads the modification dates of three files in the app's own
+  containers -- two in the app bundle, and a downloaded patch in the app's
+  Documents directory -- to tell whether the patch predates the installed
+  build.
+- **Tracking** -- none, and no tracking domains.
+- **Data collected**, declared as not linked to the user and not used for
+  tracking:
+  - *Device ID* -- a random identifier, created once per installation and sent
+    with update checks (purposes: app functionality, analytics).
+  - *Other diagnostic data* -- reports about a patch that failed to load, did
+    not match the app, or was removed (purpose: app functionality).
+
+The manifest describes this SDK only. Combine it with what your own code and
+your other SDKs collect when you fill in your app's privacy details in App
+Store Connect.
+
+If your app links its pods statically (`use_frameworks! :linkage => :static`,
+or no `use_frameworks!`), the plugin's code is linked into your app's own
+executable, and App Store Connect may not match it to the plugin's manifest.
+In that case, or whenever an upload still reports the file-timestamp category
+for your app, add `NSPrivacyAccessedAPICategoryFileTimestamp` with reason
+`C617.1` to your app's own `PrivacyInfo.xcprivacy`. If your app already
+declares it, leave it in place.
+
 ## Platform Behavior
 
 | Platform | Patch Type | Restart Required | Live Reload |

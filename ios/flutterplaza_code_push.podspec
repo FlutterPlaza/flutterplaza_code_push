@@ -16,6 +16,13 @@ download patches, and roll back — all at runtime.
   s.source           = { :path => '.' }
   s.source_files     = 'Classes/**/*'
   s.public_header_files = 'Classes/**/*.h'
+  # Privacy manifest. Delivered as a resource bundle, not through
+  # `resources`: when pods are linked statically, plain resources are copied
+  # to the app's root, where the manifests of different pods and the app's
+  # own would overwrite one another.
+  s.resource_bundles = {
+    'flutterplaza_code_push_privacy' => ['Resources/PrivacyInfo.xcprivacy']
+  }
   s.dependency 'Flutter'
   s.platform = :ios, '12.0'
 
