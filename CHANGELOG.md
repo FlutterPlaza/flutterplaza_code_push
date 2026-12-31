@@ -1,9 +1,12 @@
 ## Unreleased
 
-- Fixes a race where combining `CodePush.init(...)` in `main()` with
-  `CodePushOverlay` could install the first patch without showing the
-  banner: a later `init` now fully supersedes an earlier one, and a check
-  that lost to an in-flight one retries automatically.
+- `CodePush.init(...)` in `main()` now combines with `CodePushOverlay`: the
+  overlay takes over the update cycle and shows the banner for the first patch.
+- `CodePushOverlay` keeps its update checks, and still shows the banner for a
+  patch that was downloading, when it is re-keyed or remounted.
+- A rate-limited update check is retried automatically after the wait the
+  server asks for; `CodePush.status` shows `Rate limited…` for it rather than
+  `No update (204)`.
 - Adds `CodePush.statusPatchActive`, a named constant for the
   `'Patch active'` status value (value unchanged).
 - Overlapping `checkAndInstall` calls now report their own reason
@@ -19,9 +22,6 @@
   payloads listen to `CodePush.moduleResult` directly.
 - `checkForUpdate` throws on engines without code push; use `hasCodePushEngine`
   to detect support without catching.
-- Combining `CodePush.init(...)` in `main()` with `CodePushOverlay` can install
-  the first patch with no banner — pass `config:` to the overlay, or drive
-  `CodePush.init`/`checkAndInstall` yourself.
 
 ## 0.1.11
 

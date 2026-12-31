@@ -1,6 +1,16 @@
 import 'dart:async' show Completer, Timer, TimeoutException, unawaited;
 import 'dart:convert' show base64Encode, jsonDecode, jsonEncode, utf8;
-import 'dart:io' show Directory, File, FileMode, HttpClient, Platform, exit;
+import 'dart:io'
+    show
+        Directory,
+        File,
+        FileMode,
+        HttpClient,
+        HttpClientResponse,
+        HttpHeaders,
+        HttpStatus,
+        Platform,
+        exit;
 import 'dart:math' show Random;
 
 import 'dart:ui' as ui;
@@ -105,10 +115,43 @@ abstract final class CodePush {
   static Timer? _timer;
   static Timer? _launchTimer;
 
+  /// The one pending retry of a check the server rate-limited (see
+  /// [_scheduleRateLimitRetry]). It belongs to the live session: [init]
+  /// and [dispose] cancel it, and so does the server's answer to a
+  /// check about that session's target.
+  static Timer? _rateLimitRetryTimer;
+
   /// Bumped by every [init] and [dispose]; async init work checks it
   /// after each await so a stale closure can't start timers for a
   /// session that was disposed or re-initialized mid-flight.
+  ///
+  /// The value [init] bumps it to also names the session it starts: that
+  /// is the token [_disposeSession] compares, so an owner can end the
+  /// session it started without ending a later one.
   static int _initEpoch = 0;
+
+  /// The session started by the most recent [init], whether or not it
+  /// is still running; null until the first one. Kept after [dispose]
+  /// because what a check still in flight may do depends on the last
+  /// session to start, not only on one that is live (see
+  /// [_isSuperseded]).
+  static _UpdateSession? _latestSession;
+
+  /// The running session: [_latestSession] until [dispose] or the next
+  /// [init] moves [_initEpoch] on. Timers and `onUpdateReady` callbacks
+  /// belong to this session and to no other.
+  static _UpdateSession? get _liveSession {
+    final session = _latestSession;
+    return session != null && session.epoch == _initEpoch ? session : null;
+  }
+
+  /// [_liveSession] once its update flow is running. Null while the
+  /// store-install gate is still deciding, and for good when the gate
+  /// keeps updates off.
+  static _UpdateSession? get _activeSession {
+    final session = _liveSession;
+    return session != null && session.flowStarted ? session : null;
+  }
 
   /// Maximum consecutive failed boots before auto-rollback.
   static const int _maxBootAttempts = 3;
@@ -293,6 +336,15 @@ abstract final class CodePush {
   ///
   /// When a patch is installed, [onUpdateReady] is called so you can
   /// prompt the user to restart.
+  ///
+  /// Calling [init] again starts a new session in place of the current
+  /// one: the earlier session's periodic check stops and its
+  /// [onUpdateReady] is not called again. A check that is already in
+  /// flight carries on for the new session when both use the same
+  /// server, app, release version and channel, unless
+  /// [disableOnPlayStoreInstalls] keeps updates off for the new one;
+  /// with a different configuration it is abandoned and the new
+  /// session runs its own.
   static void init({
     String serverUrl = defaultServerUrl,
     required String appId,
@@ -301,6 +353,29 @@ abstract final class CodePush {
     String channel = 'production',
     VoidCallback? onUpdateReady,
     bool disableOnPlayStoreInstalls = false,
+  }) {
+    _startSession(
+      serverUrl: serverUrl,
+      appId: appId,
+      releaseVersion: releaseVersion,
+      interval: interval,
+      channel: channel,
+      onUpdateReady: onUpdateReady,
+      disableOnPlayStoreInstalls: disableOnPlayStoreInstalls,
+    );
+  }
+
+  /// [init], returning the token that names the session it starts. An
+  /// owner that must end only its own session — [CodePushOverlay] does —
+  /// hands the token back to [_disposeSession].
+  static int _startSession({
+    required String serverUrl,
+    required String appId,
+    required String releaseVersion,
+    required Duration interval,
+    required String channel,
+    required VoidCallback? onUpdateReady,
+    required bool disableOnPlayStoreInstalls,
   }) {
     print('[CP-INIT] CodePush.init called');
     // Store the config so `CodePushOverlay` can reuse it without
@@ -322,8 +397,21 @@ abstract final class CodePush {
     // load, before the Flutter engine boots. See CHANGELOG.
 
     _timer?.cancel();
+    // A retry belongs to the session that scheduled it.
+    _cancelRateLimitRetry();
 
     final epoch = ++_initEpoch;
+    final session = _UpdateSession(
+      epoch: epoch,
+      target: _UpdateTarget(
+        serverUrl: serverUrl,
+        appId: appId,
+        releaseVersion: releaseVersion,
+        channel: channel,
+      ),
+      onUpdateReady: onUpdateReady,
+    );
+    _latestSession = session;
     unawaited(() async {
       // Developer-selected store-only mode: when enabled and this build
       // was installed from the Play Store, OTA stays off for the whole
@@ -359,6 +447,12 @@ abstract final class CodePush {
       // A dispose() or a newer init() during the await above owns the
       // session now — don't start timers for a stale one.
       if (epoch != _initEpoch) return;
+      // From here on updates are on for this session, which is what
+      // lets a check that was already in flight carry on for it (see
+      // [_isSuperseded]). Until this line — while the store-install
+      // gate above is still deciding, and for good when it returned
+      // early — such a check stops instead.
+      session.flowStarted = true;
       _startUpdateFlow(
         serverUrl: serverUrl,
         appId: appId,
@@ -369,6 +463,7 @@ abstract final class CodePush {
         onUpdateReady: onUpdateReady,
       );
     }());
+    return epoch;
   }
 
   /// Starts crash protection, the first update check, and the periodic
@@ -471,12 +566,166 @@ abstract final class CodePush {
   }
 
   /// Stops automatic update checking and cancels the launch timer.
+  ///
+  /// A check that is already in flight is not interrupted: it runs to
+  /// completion, including installing a patch it was already fetching.
+  /// No `onUpdateReady` is called for it — the session that passed the
+  /// callback has ended.
   static void dispose() {
+    // The ended session stays on record (see [_latestSession]), but it
+    // must not keep its listener — often a widget's state — alive:
+    // nothing is announced to it from here on.
+    _liveSession?.onUpdateReady = null;
     _initEpoch++;
     _timer?.cancel();
     _timer = null;
     _launchTimer?.cancel();
     _launchTimer = null;
+    _cancelRateLimitRetry();
+  }
+
+  /// [dispose], for an owner that started its session with
+  /// [_startSession]: a no-op unless [token] still names the live
+  /// session, so a late teardown cannot end a session that someone else
+  /// has started since.
+  static void _disposeSession(int token) {
+    if (token == _initEpoch) dispose();
+  }
+
+  /// Whether a check that entered under [entryEpoch], asking about
+  /// [target], must stop because a session has started since.
+  ///
+  /// Only a session that started AFTER the check can stop it, and only
+  /// the most recent one counts. With none, the check carries on — its
+  /// own session is still running, or ended with nothing in its place
+  /// (a bare [dispose]): the work is still wanted, there is just no
+  /// one to tell.
+  ///
+  /// A later session with the same target that runs its update flow
+  /// does not stop the check either: it would ask the server the very
+  /// same question, and the server answers a device only so often, so
+  /// an answer already on its way must not be thrown away.
+  ///
+  /// The check stops when the later session has a different target —
+  /// the answer is to a question nobody is asking any more — or has not
+  /// started its update flow: it is still deciding whether updates are
+  /// allowed for this install, or has decided they are not. Whether
+  /// that session has itself ended since makes no difference: it was
+  /// the last word on what this app wants.
+  static bool _isSuperseded(int entryEpoch, _UpdateTarget target) {
+    final latest = _latestSession;
+    if (latest == null || latest.epoch <= entryEpoch) return false;
+    return !latest.flowStarted || latest.target != target;
+  }
+
+  /// Tells whoever is listening that an install awaits its restart.
+  ///
+  /// A check still in its own session reports to the callback it was
+  /// given. A check that outlived its session reports to the session it
+  /// carried on for — the live one, when it has the same [target] —
+  /// and otherwise to nobody: a replaced session's callback is never
+  /// called, and the pending-restart latch keeps the news for a later
+  /// check to deliver.
+  ///
+  /// The announcement token ([_pendingRestartAnnouncedEpoch]) is
+  /// stamped only when a callback actually hears it, so an install
+  /// nobody heard leaves the token for the next caller that can. With
+  /// [oncePerSession] the call re-announces an install made earlier,
+  /// which a session hears at most once.
+  static void _announceRestartPending({
+    required int entryEpoch,
+    required _UpdateTarget target,
+    required VoidCallback? onUpdateReady,
+    bool oncePerSession = false,
+  }) {
+    final VoidCallback? listener;
+    if (entryEpoch == _initEpoch) {
+      listener = onUpdateReady;
+    } else {
+      final session = _activeSession;
+      listener = session != null && session.target == target
+          ? session.onUpdateReady
+          : null;
+    }
+    if (listener == null) return;
+    if (oncePerSession && _pendingRestartAnnouncedEpoch == _initEpoch) return;
+    _pendingRestartAnnouncedEpoch = _initEpoch;
+    listener();
+  }
+
+  /// The least the client waits before a retry, whatever the server
+  /// advertised: an answer advertising no wait at all must not turn
+  /// into back-to-back requests.
+  static const Duration _minRateLimitRetryDelay = Duration(seconds: 30);
+
+  /// The longest advertised wait a retry is scheduled for. Past it the
+  /// periodic check comes around on its own.
+  static const Duration _maxRateLimitRetryDelay = Duration(hours: 1);
+
+  /// How many retries may follow one another without the server
+  /// answering a check in between. A server that keeps declining is
+  /// left alone until the next regular check.
+  static const int _maxRateLimitRetries = 3;
+
+  /// Retries made since the server last answered a check about the
+  /// live session's target.
+  static int _rateLimitRetriesUsed = 0;
+
+  /// The server declined a check about [target] as rate-limited,
+  /// advertising [advertised] as the wait. Arranges for the check to be
+  /// made again once that wait has passed, and returns the wait to
+  /// report — or null when no retry is pending as a result.
+  ///
+  /// Only the live session retries, once its update flow is running,
+  /// and only for its own target: a retry is a check the session would
+  /// have made, deferred. At most one is pending, and the most recent
+  /// answer decides when it is due — or that none is, when that answer
+  /// advertises no wait the client can use.
+  static Duration? _scheduleRateLimitRetry(
+    _UpdateTarget target,
+    Duration? advertised,
+  ) {
+    final session = _activeSession;
+    if (session == null || session.target != target) return null;
+    // Whatever was pending was waiting on an earlier answer; this one
+    // replaces it.
+    _rateLimitRetryTimer?.cancel();
+    _rateLimitRetryTimer = null;
+    if (advertised == null) return null;
+    if (_rateLimitRetriesUsed >= _maxRateLimitRetries) return null;
+    final wait = advertised < _minRateLimitRetryDelay
+        ? _minRateLimitRetryDelay
+        : advertised;
+    _rateLimitRetryTimer = Timer(wait, () {
+      _rateLimitRetryTimer = null;
+      // [init] and [dispose] cancel this timer, so the session is still
+      // the live one whenever it fires; the test is here so that stays
+      // true by construction rather than by that pairing alone.
+      if (!identical(_liveSession, session)) return;
+      _rateLimitRetriesUsed++;
+      unawaited(checkAndInstall(
+        serverUrl: session.target.serverUrl,
+        appId: session.target.appId,
+        releaseVersion: session.target.releaseVersion,
+        channel: session.target.channel,
+        onUpdateReady: session.onUpdateReady,
+      ));
+    });
+    return wait;
+  }
+
+  /// The server answered a check about [target]. If that is the live
+  /// session's target, whatever a pending retry was waiting to ask has
+  /// just been asked: drop it.
+  static void _settleRateLimitRetry(_UpdateTarget target) {
+    if (_activeSession?.target == target) _cancelRateLimitRetry();
+  }
+
+  /// Drops the pending retry, if any, and forgets how many were used.
+  static void _cancelRateLimitRetry() {
+    _rateLimitRetryTimer?.cancel();
+    _rateLimitRetryTimer = null;
+    _rateLimitRetriesUsed = 0;
   }
 
   /// Checks the server for updates, downloads and installs if available.
@@ -484,14 +733,32 @@ abstract final class CodePush {
   /// Returns `true` if a patch was installed (restart needed).
   ///
   /// [onUpdateReady] can fire even on a `false` return: when an install
-  /// from THIS session still awaits its restart, the first caller (per
-  /// session) that passes a callback and finds the patch already
-  /// installed receives the pending-restart announcement — that is how
-  /// a caller whose own first check lost a race to the installing chain
-  /// still learns an update awaits. One announcement per session; a
-  /// caller passing no callback does not consume it. UIs with several
-  /// listeners should observe [status]/[moduleResult] rather than rely
-  /// on every call's callback firing.
+  /// made earlier in this app run still awaits its restart, the first
+  /// caller (per [init] session) that passes a callback and finds the
+  /// patch already installed receives the pending-restart announcement
+  /// — that is how a session started after the install still learns an
+  /// update awaits. One announcement per session; a caller passing no
+  /// callback does not consume it. UIs with several listeners should
+  /// observe [status]/[moduleResult] rather than rely on every call's
+  /// callback firing.
+  ///
+  /// A check can outlive the session it started in. If [init] replaces
+  /// that session while the check is running, the check carries on for
+  /// the new session when the two share server, app, release version
+  /// and channel — and an install is then announced to the NEW
+  /// session's `onUpdateReady`, never to the [onUpdateReady] passed
+  /// here. With a different configuration, or when the new session has
+  /// not started checking — it is still deciding whether updates are
+  /// allowed for this install, or has decided they are not — the check
+  /// stops at its next network step and returns `false` with
+  /// `'Check superseded by a newer init'`. After a bare [dispose] it
+  /// runs to completion and calls no callback.
+  ///
+  /// When the server answers that this device checked too recently, the
+  /// result is `false` with a status starting `'Rate limited'` — which
+  /// is not "no update". While an [init] session with this
+  /// configuration is running, the check is then repeated automatically
+  /// once the wait the server asked for has passed.
   ///
   /// Status contract: every `false` return leaves its reason as the FINAL
   /// [status] write of that check, so reading [status] immediately after the
@@ -525,21 +792,40 @@ abstract final class CodePush {
     // transient and cannot mask a statusPatchActive edge (notifications are
     // synchronous, so that edge has already been delivered).
     final entryEpoch = _initEpoch;
+    final target = _UpdateTarget(
+      serverUrl: serverUrl,
+      appId: appId,
+      releaseVersion: releaseVersion,
+      channel: channel,
+    );
     if (_checkInFlight) {
       status.value = 'A check is already running';
-      // Re-arm ONLY when a LIVE caller lost to a STALE in-flight check
-      // — the #30 starvation shape: a superseded chain took the guard
-      // just before the supersede, and without a retry the live
-      // session's first check waits for the periodic timer (default
-      // 4h) or an app resume. Same-epoch overlaps (timer + resume +
-      // manual) keep the long-standing quiet-loser semantics — no
-      // retry — which several tests pin. The retry re-checks the
-      // epoch at fire time; the guard serializes any concurrent
-      // re-arms, so this cannot stampede.
-      final done = _checkDone;
-      if (done != null && _inFlightEpoch != _initEpoch) {
-        unawaited(done.future.then((_) {
+      // A caller from the LIVE session that lost to a check started
+      // before that session waits to learn how the check ended (#30).
+      //
+      // It got the server's answer for the SAME configuration: that is
+      // this session's answer too, and any install was announced to
+      // this session (see [_announceRestartPending]). Asking again
+      // would spend a second check on a settled question — and the
+      // server answers a device only so often.
+      //
+      // Anything else — it asked about a different configuration, was
+      // abandoned, or never reached the server: the session still has
+      // no answer, so this call runs again. Without that its first
+      // check would wait for the periodic timer (default 4h) or an app
+      // resume.
+      //
+      // Same-epoch overlaps (timer + resume + manual) keep the
+      // long-standing quiet-loser semantics — no retry — which several
+      // tests pin. The retry re-checks the epoch at fire time; the
+      // guard serializes any concurrent re-arms, so this cannot
+      // stampede.
+      final holderDone = _checkDone;
+      if (holderDone != null && _inFlightEpoch != _initEpoch) {
+        final holderTarget = _inFlightTarget;
+        unawaited(holderDone.future.then((answered) {
           if (entryEpoch != _initEpoch) return;
+          if (answered && holderTarget == target) return;
           unawaited(checkAndInstall(
             serverUrl: serverUrl,
             appId: appId,
@@ -553,7 +839,14 @@ abstract final class CodePush {
     }
     _checkInFlight = true;
     _inFlightEpoch = entryEpoch;
-    _checkDone = Completer<void>();
+    _inFlightTarget = target;
+    final checkDone = _checkDone = Completer<bool>();
+    // Whether this check got the server's answer for its target and
+    // kept it: false until the offer round trip completes, and again
+    // if the check is then abandoned because the session around it
+    // changed (see [_isSuperseded]). Reported to any caller waiting on
+    // the guard.
+    var answered = false;
     try {
       print('[CP] checkAndInstall start');
       status.value = 'Checking server...';
@@ -591,14 +884,30 @@ abstract final class CodePush {
           '${deviceHash != null ? '&device_hash=$deviceHash' : ''}';
 
       final r = await _httpGet(url);
-      // A dispose() or newer init() during the offer round trip owns
-      // the session now — a stale chain must not proceed to download
-      // and install with superseded serverUrl/appId (#30). Checked at
-      // the two network chokepoints, which bound every irreversible
-      // side effect in this method.
-      if (entryEpoch != _initEpoch) {
+      // A session may have started during the offer round trip. A check
+      // must not go on to download and install for a configuration the
+      // app has moved away from (#30) — but one that asks what the new
+      // session asks carries on; [_isSuperseded] draws the line.
+      // Checked at the two network chokepoints, which bound every
+      // irreversible side effect in this method.
+      if (_isSuperseded(entryEpoch, target)) {
         status.value = 'Check superseded by a newer init';
         return false;
+      }
+      answered = true;
+      if (r.rateLimited) {
+        // Not "no update": the server declined to answer because this
+        // device checked a moment ago. Ask again once the wait it
+        // advertised has passed, rather than leave the question open
+        // until the next periodic check.
+        final wait = _scheduleRateLimitRetry(target, r.retryAfter);
+        status.value = wait == null
+            ? 'Rate limited'
+            : 'Rate limited — retrying in ${wait.inSeconds}s';
+        return false;
+      }
+      if (r.statusCode == 200 || r.statusCode == 204) {
+        _settleRateLimitRetry(target);
       }
       if (r.statusCode == 204 || r.statusCode != 200) {
         status.value = 'No update (${r.statusCode})';
@@ -699,23 +1008,24 @@ abstract final class CodePush {
             patchHash: serverPatchHash,
           )) {
         status.value = 'Patch already installed';
-        // Re-deliver the update-ready notification when an install from
-        // THIS session is still pending a restart: a live caller whose
-        // first check lost to a chain that then completed the install
-        // (the #30 install-window door) would otherwise land here and
-        // never hear that an update awaits — patch installed, no
-        // banner. ONE announcement per session (the announced-epoch
-        // marker): without it this branch is a sticky level and every
-        // periodic/resume check re-fires the banner until restart. The
-        // return value stays false (nothing newly downloaded).
-        // A caller with no callback must not consume the session's one
-        // announcement token — the next caller that CAN hear it gets it.
-        if (_installPendingRestart &&
-            onUpdateReady != null &&
-            entryEpoch == _initEpoch &&
-            _pendingRestartAnnouncedEpoch != _initEpoch) {
-          _pendingRestartAnnouncedEpoch = _initEpoch;
-          onUpdateReady();
+        // Re-deliver the update-ready notification when an install made
+        // earlier in this process is still pending a restart: a session
+        // that started after the install — or whose own check had
+        // nothing new to download — would otherwise land here and never
+        // hear that an update awaits (#30). ONE announcement per
+        // session (the announced-epoch marker): without it this branch
+        // is a sticky level and every periodic/resume check re-fires
+        // the banner until restart. The return value stays false
+        // (nothing newly downloaded). A caller with no callback does
+        // not consume the session's one announcement token — the next
+        // caller that CAN hear it gets it.
+        if (_installPendingRestart) {
+          _announceRestartPending(
+            entryEpoch: entryEpoch,
+            target: target,
+            onUpdateReady: onUpdateReady,
+            oncePerSession: true,
+          );
         }
         return false;
       }
@@ -817,7 +1127,11 @@ abstract final class CodePush {
       status.value = 'Downloading patch...';
       print('[CP] downloading from $patchUrl');
       final dlR = await _httpGetBytes(patchUrl);
-      if (entryEpoch != _initEpoch) {
+      // Second chokepoint, same rule as after the offer: a download for
+      // a configuration the app has moved away from is dropped; one the
+      // new session would have fetched itself is kept.
+      if (_isSuperseded(entryEpoch, target)) {
+        answered = false;
         status.value = 'Check superseded by a newer init';
         return false;
       }
@@ -944,20 +1258,19 @@ abstract final class CodePush {
               // persistAndRestart — or persistSilently after a rollback
               // reverted the app-facing content this session: the
               // module is resident but moduleResult was cleared, so a
-              // restart DOES change what the user sees. Surface it —
-              // but never through a superseded session's callback; the
-              // pending-restart latch lets the live session's next
-              // check re-announce instead.
+              // restart DOES change what the user sees. Surface it to
+              // the session this check is working for — never through a
+              // replaced session's callback; when nobody can hear it,
+              // the pending-restart latch lets a later check
+              // re-announce instead.
               _installPendingRestart = true;
               _installSeq++;
               status.value = statusRestartToApply;
-              // Stamp the session's announcement token only when a
-              // callback actually hears it — a callback-less installer
-              // must leave the token for the next caller that can.
-              if (entryEpoch == _initEpoch && onUpdateReady != null) {
-                _pendingRestartAnnouncedEpoch = _initEpoch;
-                onUpdateReady();
-              }
+              _announceRestartPending(
+                entryEpoch: entryEpoch,
+                target: target,
+                onUpdateReady: onUpdateReady,
+              );
               return true;
           }
         }
@@ -1006,19 +1319,19 @@ abstract final class CodePush {
           );
         }
         // The install is committed regardless of who ran it, so the
-        // status is true either way — but the notification must not go
-        // to a superseded session's callback. The pending-restart latch
-        // lets the live session's next check (including the #30
-        // re-arm's) re-announce through the already-installed branch.
+        // status is true either way. The notification goes to the
+        // session this check is working for (same rule as the iOS
+        // tail): never to a replaced session's callback, and when
+        // nobody can hear it the pending-restart latch lets a later
+        // check re-announce through the already-installed branch.
         _installPendingRestart = true;
         _installSeq++;
         status.value = statusRestartToApply;
-        // Same token rule as the iOS tail: only a heard announcement
-        // consumes it.
-        if (entryEpoch == _initEpoch && onUpdateReady != null) {
-          _pendingRestartAnnouncedEpoch = _initEpoch;
-          onUpdateReady();
-        }
+        _announceRestartPending(
+          entryEpoch: entryEpoch,
+          target: target,
+          onUpdateReady: onUpdateReady,
+        );
         return true;
       }
     } catch (e) {
@@ -1026,42 +1339,42 @@ abstract final class CodePush {
       return false;
     } finally {
       _checkInFlight = false;
-      _checkDone?.complete();
       _checkDone = null;
+      checkDone.complete(answered);
     }
   }
 
   /// Guards [checkAndInstall] against overlapping invocations.
   static bool _checkInFlight = false;
 
-  /// True once an install THIS SESSION committed and still awaits a
+  /// True once an install committed in this process and still awaits a
   /// restart. The already-installed branch consults it to re-announce
-  /// update-ready to a live caller whose own check had nothing new to
-  /// download — the #30 install-window door: without this, a stale
-  /// chain finishing the install consumed the only notification and
-  /// the live session's banner never appeared. Cleared by rollback and
-  /// by the server-withdrawal convergence branch.
+  /// update-ready to a session that has not heard yet — one that
+  /// started after the install, or whose callback could not be reached
+  /// when the install landed (#30). Cleared by rollback and by the
+  /// server-withdrawal convergence branch.
   ///
   /// [_pendingRestartAnnouncedEpoch] records which SESSION already got
-  /// its announcement (delivered at install time or re-announced here),
-  /// making the notification edge-triggered per session: the periodic
-  /// timer and resume checks of the same session never re-fire it, and
-  /// a genuinely new session (a later init, e.g. an overlay remount)
-  /// gets exactly one.
+  /// its announcement (delivered at install time or re-announced
+  /// later; see [_announceRestartPending]), making the notification
+  /// edge-triggered per session: the periodic timer and resume checks
+  /// of the same session never re-fire it, and a genuinely new session
+  /// (a later init, e.g. an overlay remount) gets exactly one.
   static bool _installPendingRestart = false;
   static int _pendingRestartAnnouncedEpoch = -1;
 
-  /// Whether an install from this session still awaits its restart.
+  /// Whether an install made during this app run still awaits its
+  /// restart.
   ///
   /// The status channel is BUSY (every check overwrites it), so UI that
   /// needs the pending-restart level must read it here, not by string-
   /// comparing [status] — the overlay's banner is driven off this.
   static bool get isRestartPending => _installPendingRestart;
 
-  /// Monotonic count of installs committed this session. Each commit is
-  /// a new "episode": a banner dismissal belongs to the episode it was
-  /// made in, so a LATER install re-offers while a re-announce of the
-  /// same pending install does not.
+  /// Monotonic count of installs committed during this app run. Each
+  /// commit is a new "episode": a banner dismissal belongs to the
+  /// episode it was made in, so a LATER install re-offers while a
+  /// re-announce of the same pending install does not.
   static int _installSeq = 0;
 
   /// The current install episode (see [_installSeq]).
@@ -1084,11 +1397,15 @@ abstract final class CodePush {
   }
 
   /// Completes when the in-flight [checkAndInstall] releases the guard,
-  /// so a live caller that lost to a STALE check can re-arm (#30
-  /// starvation). [_inFlightEpoch] records which session's check holds
-  /// the guard; a live-vs-live loss keeps the quiet-loser semantics.
-  static Completer<void>? _checkDone;
+  /// with whether that check got the server's answer for its target
+  /// (and was not abandoned afterwards). A live caller that lost to a
+  /// check from an earlier session uses it to decide whether to run
+  /// again (#30 starvation). [_inFlightEpoch] and [_inFlightTarget]
+  /// record which session's check holds the guard and what it is
+  /// asking; a live-vs-live loss keeps the quiet-loser semantics.
+  static Completer<bool>? _checkDone;
   static int _inFlightEpoch = 0;
+  static _UpdateTarget? _inFlightTarget;
 
   /// Maximum accepted patch download size. Visible for tests; real
   /// patches are tens of megabytes, so the default is generous.
@@ -2664,16 +2981,18 @@ class CodePushConfig {
 /// );
 /// ```
 ///
-/// The overlay calls [CodePush.init] itself in its `initState`. Calling
-/// `CodePush.init(...)` in `main()` as well — **even WITHOUT an
-/// `onUpdateReady:`** — starts a second check cycle that races the overlay's:
-/// it usually wins the single-flight guard and installs the first patch, so
-/// no banner appears that session (and with an `onUpdateReady:`, that stray
-/// callback can still fire once, unguarded). So:
-/// **pass `config:` to the overlay and do NOT call `CodePush.init` in `main()`**
-/// (see the [config] field). To own the update lifecycle instead, drive
-/// [CodePush.init] / [CodePush.checkAndInstall] directly rather than using
-/// this widget.
+/// The overlay calls [CodePush.init] itself in its `initState`, so passing
+/// `config:` here is all the setup an app needs. Calling `CodePush.init(...)`
+/// in `main()` as well is supported: the overlay takes over from that
+/// session — including, when both use the same configuration, a check it
+/// still has in flight — and the banner appears for the patch that check
+/// installs. An `onUpdateReady:` passed in `main()` is called only for an
+/// install that completes before the overlay mounts. To own the update
+/// lifecycle instead, drive [CodePush.init] / [CodePush.checkAndInstall]
+/// directly rather than using this widget.
+///
+/// Unmounting the overlay ends the update cycle it started, and no other:
+/// one the app has started for itself since keeps running.
 class CodePushOverlay extends StatefulWidget {
   const CodePushOverlay({
     super.key,
@@ -2685,14 +3004,12 @@ class CodePushOverlay extends StatefulWidget {
 
   /// Code push configuration.
   ///
-  /// Optional from 0.1.6 onward. **Prefer passing `config:` here directly**
-  /// and NOT calling `CodePush.init` in `main()`: a `main()`-level `init`
-  /// (even without `onUpdateReady:`) starts a second check cycle that races
-  /// the overlay's and usually installs the first patch with no banner (see
-  /// the class doc). When [config] is omitted the overlay falls back to
+  /// Optional from 0.1.6 onward. Passing `config:` here is the simplest
+  /// setup: the overlay owns the update lifecycle and `main()` needs no
+  /// `CodePush.init` call. When [config] is omitted the overlay falls back to
   /// [CodePush.lastConfig] — the config from the most recent [CodePush.init] —
-  /// which exists for apps that already call `init` for other reasons, but the
-  /// overlay-owns-the-lifecycle path is passing `config:` here.
+  /// for apps that call `init` in `main()` (the class doc covers how the two
+  /// combine).
   ///
   /// Passing a non-null [config] here always wins, for cases where the
   /// overlay needs different settings from whatever `init` was called
@@ -2749,9 +3066,8 @@ class CodePushOverlay extends StatefulWidget {
   /// app's `MaterialApp` (or a context from inside the app), not the
   /// builder's context.
   ///
-  /// [CodePushOverlay]'s class doc covers the `init`-in-`main()` race —
-  /// don't call `CodePush.init` in `main()` (even without `onUpdateReady:`)
-  /// alongside the overlay; pass `config:` to the overlay instead.
+  /// [CodePushOverlay]'s class doc covers combining the overlay with a
+  /// `CodePush.init` call in `main()`.
   final Widget Function(
     BuildContext context,
     VoidCallback onRestart,
@@ -2798,12 +3114,21 @@ class _CodePushOverlayState extends State<CodePushOverlay>
   int _dismissedInstallSeq = -1;
 
   /// The update-cycle override THIS state captured in [initState].
-  /// Resume and dispose consult the capture, not the static, so an
-  /// override installed or cleared mid-lifetime cannot make dispose
-  /// tear down a live cycle this widget never started (or leak one it
-  /// did start). Null ⇒ this state drives the real cycle.
+  /// Resume consults the capture, not the static, so an override
+  /// installed or cleared mid-lifetime cannot switch this state between
+  /// the seam and the real cycle. Null ⇒ this state drives the real
+  /// cycle, and [_sessionToken] names the session it started.
   void Function(CodePushConfig config, VoidCallback onUpdateReady)?
       _cycleOverride;
+
+  /// The update session THIS state started in [initState]; null under
+  /// the test seam, which starts none. [dispose] ends that session and
+  /// no other: when an overlay is replaced within one frame (a key
+  /// change), the framework runs the new state's `initState` BEFORE
+  /// this state's `dispose`, so by then the live session belongs to the
+  /// replacement — as it does when the app has called [CodePush.init]
+  /// for itself since.
+  int? _sessionToken;
 
   /// Effective config: an explicit `widget.config` always wins, then
   /// falls back to `CodePush.lastConfig` (set by an earlier
@@ -2840,7 +3165,7 @@ class _CodePushOverlayState extends State<CodePushOverlay>
       override(cfg, _markUpdateReady);
       return;
     }
-    CodePush.init(
+    _sessionToken = CodePush._startSession(
       serverUrl: cfg.serverUrl,
       appId: cfg.appId,
       releaseVersion: cfg.releaseVersion,
@@ -2900,11 +3225,11 @@ class _CodePushOverlayState extends State<CodePushOverlay>
   void dispose() {
     CodePush.status.removeListener(_onModuleLoaded);
     CodePush.moduleResult.removeListener(_onModuleLoaded);
-    // Under the test seam the overlay never started the live cycle, so it
-    // must not tear one down either — CodePush.dispose() is process-global.
-    // Decided by the override captured in initState, not the static: the
-    // two can disagree if a test (un)installs the seam mid-lifetime.
-    if (_cycleOverride == null) CodePush.dispose();
+    // End the session this state started — and only that one (see
+    // [_sessionToken]). Under the test seam the overlay never started a
+    // live cycle, so there is no token and nothing to tear down.
+    final token = _sessionToken;
+    if (token != null) CodePush._disposeSession(token);
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
@@ -2913,8 +3238,8 @@ class _CodePushOverlayState extends State<CodePushOverlay>
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
       final cfg = _config;
-      // Same capture rule as dispose(): resume follows whichever mode
-      // this state started in.
+      // Resume follows whichever mode this state started in (see
+      // [_cycleOverride]).
       final override = _cycleOverride;
       if (override != null) {
         override(cfg, _markUpdateReady);
@@ -3086,13 +3411,108 @@ class CodePushPatchBuilder extends StatelessWidget {
   }
 }
 
+// ── Update sessions ───────────────────────────────────────────────────
+
+/// What an update check asks the server about. Two checks with equal
+/// targets ask the same question, so an answer to one is an answer to
+/// the other.
+@immutable
+class _UpdateTarget {
+  const _UpdateTarget({
+    required this.serverUrl,
+    required this.appId,
+    required this.releaseVersion,
+    required this.channel,
+  });
+
+  final String serverUrl;
+  final String appId;
+  final String releaseVersion;
+  final String channel;
+
+  @override
+  bool operator ==(Object other) =>
+      other is _UpdateTarget &&
+      other.serverUrl == serverUrl &&
+      other.appId == appId &&
+      other.releaseVersion == releaseVersion &&
+      other.channel == channel;
+
+  @override
+  int get hashCode => Object.hash(serverUrl, appId, releaseVersion, channel);
+}
+
+/// One run of the automatic update cycle: what a [CodePush.init] call
+/// starts, until the next [CodePush.init] or [CodePush.dispose].
+class _UpdateSession {
+  _UpdateSession({
+    required this.epoch,
+    required this.target,
+    required this.onUpdateReady,
+  });
+
+  /// The value [CodePush.init] bumped the epoch counter to for this
+  /// session. It doubles as the session's token.
+  final int epoch;
+
+  final _UpdateTarget target;
+
+  /// Who hears that an install awaits its restart, if anyone. Cleared
+  /// when the session is disposed.
+  VoidCallback? onUpdateReady;
+
+  /// Set once the session's update flow is running. False while the
+  /// store-install gate is still deciding, and for good when the gate
+  /// keeps updates off for this install.
+  bool flowStarted = false;
+}
+
 // ── HTTP helpers (run in isolates) ────────────────────────────────────
 
 class _HttpResult {
   final int statusCode;
   final String body;
   final List<int> bytes;
-  const _HttpResult(this.statusCode, this.body, this.bytes);
+
+  /// An update check the server declined to answer because this device
+  /// asked too recently. Not the same as "no update": the question is
+  /// still open.
+  final bool rateLimited;
+
+  /// How long the server asked the client to wait before asking again,
+  /// when it said so in a form the client accepts.
+  final Duration? retryAfter;
+
+  const _HttpResult(
+    this.statusCode,
+    this.body,
+    this.bytes, {
+    this.rateLimited = false,
+    this.retryAfter,
+  });
+}
+
+/// The first value of a response header, or null. (`HttpHeaders.value`
+/// throws when a header is repeated, and a repeated header must not
+/// turn an answer into an error.)
+String? _firstHeaderValue(HttpClientResponse response, String name) {
+  final values = response.headers[name];
+  return values == null || values.isEmpty ? null : values.first;
+}
+
+/// Reads a `Retry-After` given as a whole number of seconds. Anything
+/// else — a date, a negative or non-numeric value, a wait longer than
+/// the client is prepared to schedule — is "no usable delay": the
+/// caller then schedules nothing and the periodic check stands in.
+///
+/// The length bound keeps the arithmetic far from overflow whatever the
+/// header holds.
+Duration? _parseRetryAfter(String? value, {required Duration max}) {
+  if (value == null) return null;
+  final text = value.trim();
+  if (!RegExp(r'^[0-9]{1,9}$').hasMatch(text)) return null;
+  final wait = Duration(seconds: int.parse(text));
+  return wait > max ? null : wait;
 }
 
 Future<_HttpResult> _httpGet(String url) async {
@@ -3124,7 +3544,22 @@ Future<_HttpResult> _httpGet(String url) async {
         return const _HttpResult(-1, '', <int>[]);
       }
     }
-    return _HttpResult(response.statusCode, utf8.decode(bytes), bytes);
+    // A 204 that carries the rate-limit marker is the server declining
+    // to answer, with the wait it asks for alongside.
+    final rateLimited = response.statusCode == HttpStatus.noContent &&
+        _firstHeaderValue(response, 'x-codepush-status') == 'rate_limited';
+    return _HttpResult(
+      response.statusCode,
+      utf8.decode(bytes),
+      bytes,
+      rateLimited: rateLimited,
+      retryAfter: rateLimited
+          ? _parseRetryAfter(
+              _firstHeaderValue(response, HttpHeaders.retryAfterHeader),
+              max: CodePush._maxRateLimitRetryDelay,
+            )
+          : null,
+    );
   } finally {
     client.close(force: true);
   }

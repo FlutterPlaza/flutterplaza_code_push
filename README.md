@@ -132,7 +132,8 @@ What `init` does:
 
 ### `CodePush.dispose()`
 
-Stops automatic update checking and cancels the launch timer.
+Stops automatic update checking and cancels the launch timer. A check that is
+already in flight still runs to completion.
 
 ```dart
 CodePush.dispose();
@@ -159,11 +160,16 @@ On iOS, bytecode patches are loaded live without a restart. On Android and
 desktop, `onUpdateReady` is called so you can prompt the user to restart.
 
 `onUpdateReady` can also fire on a `false` return: when a patch installed
-earlier in this session still awaits its restart, the first call (per
+earlier in this app run still awaits its restart, the first call (per `init`
 session) that passes a callback and finds it already installed is told an
-update awaits — so a check that raced another one does not lose the
+update awaits — so a session that starts after the install still gets the
 prompt. One announcement per session; widgets with several listeners
 should observe `CodePush.status` / `CodePush.moduleResult` instead.
+
+If the server reports that this device checked too recently, the call returns
+`false` with a `Rate limited…` status. That is not "no update": while
+`CodePush.init` (or the overlay) is running, the check is repeated
+automatically once the wait the server asked for has passed.
 
 ### `CodePush.checkForUpdate()`
 
@@ -253,7 +259,7 @@ CodePush.status.addListener(() {
 
 Values include: `init`, `Checking server...`, `Downloading patch...`,
 `Patch active`, `No update (204)`, `Restart to apply`,
-`A check is already running`, etc.
+`A check is already running`, `Rate limited — retrying in 600s`, etc.
 
 The patch-loaded value is exported as `CodePush.statusPatchActive` — compare
 against that constant rather than against a copy of the string.
@@ -345,13 +351,13 @@ context has no `Navigator`/`Overlay` ancestor — drive dialogs and routes from 
 `navigatorKey` on your `MaterialApp` (or a context inside the app), not the
 builder's context.
 
-Note: `CodePushOverlay` calls `CodePush.init` itself in its `initState`.
-Calling `CodePush.init(...)` in `main()` as well — even without an
-`onUpdateReady:` — starts a second check cycle that races the overlay's and
-usually installs the first patch with no banner that session. **Pass `config:`
-to the overlay and don't call `CodePush.init` in `main()`.** To own the update
-lifecycle instead, call `CodePush.init` / `CodePush.checkAndInstall` directly
-instead of using the overlay.
+Note: `CodePushOverlay` calls `CodePush.init` itself in its `initState`, so
+passing `config:` to the overlay is all the setup an app needs. Calling
+`CodePush.init(...)` in `main()` as well is supported: the overlay takes over
+from that session — including, when both use the same configuration, a check
+it still has in flight — and the banner appears for the patch that check
+installs. To own the update lifecycle instead, call `CodePush.init` /
+`CodePush.checkAndInstall` directly instead of using the overlay.
 
 ### `CodePushConfig`
 
