@@ -29,6 +29,10 @@ void main() {
   late LoopbackUpdateServer server;
   late List<String> statuses;
 
+  /// The server's clock. A test that asserts on a wait the server computes
+  /// from it stops it first.
+  late DateTime Function() serverClock;
+
   void recordStatus() => statuses.add(CodePush.status.value);
 
   /// Polls until [condition] holds. Reports a timeout as `false` instead of
@@ -71,7 +75,8 @@ void main() {
   setUp(() async {
     patchDir = Directory.systemTemp.createTempSync('cp_session');
     engine = FakeEngine(patchDir);
-    model = UpdateServerModel();
+    serverClock = DateTime.now;
+    model = UpdateServerModel(now: () => serverClock());
     server = await LoopbackUpdateServer.start(model);
     statuses = <String>[];
     CodePush.debugResetBaselineHashCache();
@@ -359,25 +364,25 @@ void main() {
 
   group('the rate-limit answer over a real connection', () {
     test('is recognised, along with the wait it advertises', () async {
-      model.patch = null;
+      // The server's clock stands still, so the wait it advertises does not
+      // depend on how long anything here takes. The device last checked
+      // four minutes ago by that clock — in an earlier run of the app —
+      // which leaves six minutes of its ten-minute window.
+      final frozen = DateTime.utc(2026, 1, 1, 12);
+      serverClock = () => frozen;
+      model.deviceCheckedEarlier(const Duration(minutes: 4));
 
       startSession();
-      expect(await waitFor(() => statuses.contains('No update (204)')), isTrue,
-          reason: 'the session\'s first check is answered: nothing '
-              'published');
-
-      // A second check at once, inside the device's window.
-      final installed = await CodePush.checkAndInstall(
-        serverUrl: server.url,
-        appId: 'app',
-        releaseVersion: '1.0.0+1',
+      expect(
+        await waitFor(() => statuses.any((s) => s.startsWith('Rate limited'))),
+        isTrue,
+        reason: 'the session\'s first check falls inside the window',
       );
 
-      expect(installed, isFalse);
-      expect(model.outcomes, <String>['no_patch', 'rate_limited']);
-      expect(CodePush.status.value, 'Rate limited — retrying in 600s',
-          reason: 'not "No update": the question is still open, and the '
-              'session will ask again');
+      expect(model.outcomes, <String>['rate_limited']);
+      expect(CodePush.status.value, 'Rate limited — retrying in 360s',
+          reason: 'not "No update": the session has no answer yet, and '
+              'will ask again');
     });
   });
 }

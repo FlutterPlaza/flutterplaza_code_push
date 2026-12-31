@@ -27,6 +27,10 @@ class ModelReply {
 /// check a device makes in a window is answered; a further one inside the
 /// window is told it was rate-limited and how many seconds are left.
 ///
+/// It can also stand aside: [scriptedReplies] answers a check with whatever
+/// a test puts there, for the failures that reach a client in the server's
+/// place, and [downloadStatus] makes a download fail.
+///
 /// The transport is not part of the model. [LoopbackUpdateServer] puts it
 /// behind a real socket; [InProcessHttp] puts it behind `HttpOverrides`, so a
 /// widget test can drive a whole update cycle on the test clock.
@@ -55,6 +59,17 @@ class UpdateServerModel {
   /// carries.
   Map<String, String> extraOfferHeaders = const <String, String>{};
 
+  /// Replies sent to the next checks in place of the model's own — one
+  /// each, in order — without the device's turn being used. For what a
+  /// client can receive when a check fails on its way: a gateway's error, a
+  /// body no update server would send. Recorded in [outcomes] as
+  /// `scripted`.
+  final List<ModelReply> scriptedReplies = <ModelReply>[];
+
+  /// What a patch download is answered with. Anything but 200 models a
+  /// download that fails.
+  int downloadStatus = HttpStatus.ok;
+
   /// Where the offer says the patch lives. Set by the transport.
   String baseUrl = '';
 
@@ -63,7 +78,7 @@ class UpdateServerModel {
   String patchId = 'patch-1';
 
   /// Every check received, in order, and how each one was answered:
-  /// `offer`, `no_patch` or `rate_limited`.
+  /// `offer`, `no_patch`, `rate_limited` or `scripted`.
   final List<Uri> updateRequests = <Uri>[];
   final List<String> outcomes = <String>[];
 
@@ -77,6 +92,14 @@ class UpdateServerModel {
   Completer<void>? holdPatch;
 
   final Map<String, DateTime> _lastAnswered = <String, DateTime>{};
+  DateTime? _checkedEarlier;
+
+  /// Models a check this device made before the app run under test — the
+  /// app was closed and opened again, say — [ago] before now. The window
+  /// that check opened is still running, so the first check of this run
+  /// falls inside it.
+  void deviceCheckedEarlier(Duration ago) =>
+      _checkedEarlier = _now().subtract(ago);
 
   /// The counters as one line, so a failed expectation prints the whole
   /// picture rather than its first wrong number.
@@ -89,6 +112,7 @@ class UpdateServerModel {
     if (uri.path.endsWith('/patch')) {
       patchRequests++;
       await holdPatch?.future;
+      if (downloadStatus != HttpStatus.ok) return ModelReply(downloadStatus);
       return ModelReply(HttpStatus.ok, body: patch ?? const <int>[]);
     }
     // Telemetry and anything else: accepted, nothing to say.
@@ -97,7 +121,13 @@ class UpdateServerModel {
 
   Future<ModelReply> _check(Uri uri) async {
     updateRequests.add(uri);
-    final reply = _decide(uri);
+    final ModelReply reply;
+    if (scriptedReplies.isNotEmpty) {
+      outcomes.add('scripted');
+      reply = scriptedReplies.removeAt(0);
+    } else {
+      reply = _decide(uri);
+    }
     await holdUpdates?.future;
     return reply;
   }
@@ -117,7 +147,7 @@ class UpdateServerModel {
     if (limitPerDevice) {
       final device = uri.queryParameters['device_hash'] ?? '';
       final now = _now();
-      final last = _lastAnswered[device];
+      final last = _lastAnswered[device] ?? _checkedEarlier;
       if (last != null && now.difference(last) < window) {
         outcomes.add('rate_limited');
         final left = window - now.difference(last);

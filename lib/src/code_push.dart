@@ -121,6 +121,22 @@ abstract final class CodePush {
   /// check about that session's target.
   static Timer? _rateLimitRetryTimer;
 
+  /// The configuration the server's latest answer was about — an
+  /// offer, or "nothing for you" — when this run of the app read that
+  /// answer and saw it through. Null when there is none, or when the
+  /// latest one came to nothing: it was dropped with its check, or the
+  /// patch it offered was not fetched.
+  ///
+  /// It tells a check that came too soon from one that is still owed
+  /// an answer. The server answers a device only so often, and a check
+  /// it declines is too soon after its latest answer. If that answer
+  /// was to the very same question and the app has it, there is
+  /// nothing to ask again; otherwise the check is repeated once the
+  /// wait is over (see [_scheduleRateLimitRetry]). It outlives sessions
+  /// on purpose — a session that starts a moment after the answer asks
+  /// the same question, and has it.
+  static _UpdateTarget? _settledTarget;
+
   /// Bumped by every [init] and [dispose]; async init work checks it
   /// after each await so a stale closure can't start timers for a
   /// session that was disposed or re-initialized mid-flight.
@@ -331,8 +347,12 @@ abstract final class CodePush {
   /// 1. Run crash protection checks (auto-rollback if needed)
   /// 2. Check for updates immediately
   /// 3. Check periodically at the given [interval]
-  /// 4. Check on app resume from background
-  /// 5. Report launch success after [_launchGracePeriodSeconds]
+  /// 4. Report launch success after [_launchGracePeriodSeconds]
+  ///
+  /// The check when the app returns from the background is made by
+  /// [CodePushOverlay]. An app that calls [init] without the overlay
+  /// can make it by calling [checkAndInstall] from its own lifecycle
+  /// observer.
   ///
   /// When a patch is installed, [onUpdateReady] is called so you can
   /// prompt the user to restart.
@@ -567,14 +587,15 @@ abstract final class CodePush {
 
   /// Stops automatic update checking and cancels the launch timer.
   ///
-  /// A check that is already in flight is not interrupted: it runs to
-  /// completion, including installing a patch it was already fetching.
-  /// No `onUpdateReady` is called for it — the session that passed the
-  /// callback has ended.
+  /// A check that is already in flight is not interrupted by this
+  /// call: it runs to completion, including installing a patch it was
+  /// already fetching, unless a later [init] stops it (see there). The
+  /// `onUpdateReady` of the session that ended is not called for it.
   static void dispose() {
-    // The ended session stays on record (see [_latestSession]), but it
-    // must not keep its listener — often a widget's state — alive:
-    // nothing is announced to it from here on.
+    // The ended session stays on record (see [_latestSession]) without
+    // its listener. That is what keeps a check still in flight from
+    // announcing to it (see [_announceRestartPending]) — and the
+    // listener, often a widget's state, from being kept alive.
     _liveSession?.onUpdateReady = null;
     _initEpoch++;
     _timer?.cancel();
@@ -622,10 +643,11 @@ abstract final class CodePush {
   ///
   /// A check still in its own session reports to the callback it was
   /// given. A check that outlived its session reports to the session it
-  /// carried on for — the live one, when it has the same [target] —
-  /// and otherwise to nobody: a replaced session's callback is never
-  /// called, and the pending-restart latch keeps the news for a later
-  /// check to deliver.
+  /// carried on for — the latest one, when that has the same [target]
+  /// and runs its update flow — and otherwise to nobody: a replaced
+  /// session's callback is never called, a session that has ended has
+  /// none left ([dispose] took it), and the pending-restart latch keeps
+  /// the news for a later check to deliver.
   ///
   /// The announcement token ([_pendingRestartAnnouncedEpoch]) is
   /// stamped only when a callback actually hears it, so an install
@@ -642,9 +664,9 @@ abstract final class CodePush {
     if (entryEpoch == _initEpoch) {
       listener = onUpdateReady;
     } else {
-      final session = _activeSession;
-      listener = session != null && session.target == target
-          ? session.onUpdateReady
+      final latest = _latestSession;
+      listener = latest != null && latest.flowStarted && latest.target == target
+          ? latest.onUpdateReady
           : null;
     }
     if (listener == null) return;
@@ -678,15 +700,20 @@ abstract final class CodePush {
   ///
   /// Only the live session retries, once its update flow is running,
   /// and only for its own target: a retry is a check the session would
-  /// have made, deferred. At most one is pending, and the most recent
-  /// answer decides when it is due — or that none is, when that answer
-  /// advertises no wait the client can use.
+  /// have made, deferred. And only while that target's question is open
+  /// (see [_settledTarget]): when the server's latest answer was to it
+  /// and the app has that answer, the check that was declined simply
+  /// came too soon, and the session's next regular check asks again. At
+  /// most one retry is pending, and the most recent answer decides when
+  /// it is due — or that none is, when that answer advertises no wait
+  /// the client can use.
   static Duration? _scheduleRateLimitRetry(
     _UpdateTarget target,
     Duration? advertised,
   ) {
     final session = _activeSession;
     if (session == null || session.target != target) return null;
+    if (_settledTarget == target) return null;
     // Whatever was pending was waiting on an earlier answer; this one
     // replaces it.
     _rateLimitRetryTimer?.cancel();
@@ -698,10 +725,10 @@ abstract final class CodePush {
         : advertised;
     _rateLimitRetryTimer = Timer(wait, () {
       _rateLimitRetryTimer = null;
-      // [init] and [dispose] cancel this timer, so the session is still
-      // the live one whenever it fires; the test is here so that stays
-      // true by construction rather than by that pairing alone.
-      if (!identical(_liveSession, session)) return;
+      // [init] and [dispose] each cancel this timer before the live
+      // session changes, so the session that armed it is the one it
+      // fires for.
+      assert(identical(_liveSession, session));
       _rateLimitRetriesUsed++;
       unawaited(checkAndInstall(
         serverUrl: session.target.serverUrl,
@@ -714,12 +741,21 @@ abstract final class CodePush {
     return wait;
   }
 
-  /// The server answered a check about [target]. If that is the live
-  /// session's target, whatever a pending retry was waiting to ask has
-  /// just been asked: drop it.
-  static void _settleRateLimitRetry(_UpdateTarget target) {
+  /// The server answered a check about [target] — an offer, or
+  /// "nothing for you". That settles the question for [target] (see
+  /// [_settledTarget]); and if it is the live session's, whatever a
+  /// pending retry was waiting to ask has just been asked: drop it.
+  static void _settle(_UpdateTarget target) {
+    _settledTarget = target;
     if (_activeSession?.target == target) _cancelRateLimitRetry();
   }
+
+  /// The server's latest answer came to nothing: it was dropped with
+  /// its check, or the patch it offered was not fetched. Nothing is
+  /// settled any more. That holds whichever configuration the answer
+  /// was about — it used the device's turn all the same, so what was
+  /// settled before is no longer what the server's waits run from.
+  static void _reopen() => _settledTarget = null;
 
   /// Drops the pending retry, if any, and forgets how many were used.
   static void _cancelRateLimitRetry() {
@@ -731,6 +767,12 @@ abstract final class CodePush {
   /// Checks the server for updates, downloads and installs if available.
   ///
   /// Returns `true` if a patch was installed (restart needed).
+  ///
+  /// This is one check, on top of those [init] and [CodePushOverlay]
+  /// make on their own. It does not start the update cycle: an app that
+  /// uses neither has no automatic checks and no crash protection, and
+  /// on iOS a patch it installed is not applied again at the next
+  /// launch.
   ///
   /// [onUpdateReady] can fire even on a `false` return: when an install
   /// made earlier in this app run still awaits its restart, the first
@@ -756,9 +798,13 @@ abstract final class CodePush {
   ///
   /// When the server answers that this device checked too recently, the
   /// result is `false` with a status starting `'Rate limited'` — which
-  /// is not "no update". While an [init] session with this
-  /// configuration is running, the check is then repeated automatically
-  /// once the wait the server asked for has passed.
+  /// is not "no update". If that leaves a running [init] session with
+  /// this configuration without an answer — its first check after the
+  /// app was reopened, say — the check is repeated automatically once
+  /// the wait the server asked for has passed, and the status says so
+  /// (`'Rate limited — retrying in 600s'`). When the server's latest
+  /// answer in this run of the app was already to this configuration,
+  /// the check simply came too soon, and nothing is scheduled.
   ///
   /// Status contract: every `false` return leaves its reason as the FINAL
   /// [status] write of that check, so reading [status] immediately after the
@@ -803,17 +849,22 @@ abstract final class CodePush {
       // A caller from the LIVE session that lost to a check started
       // before that session waits to learn how the check ended (#30).
       //
-      // It got the server's answer for the SAME configuration: that is
-      // this session's answer too, and any install was announced to
-      // this session (see [_announceRestartPending]). Asking again
-      // would spend a second check on a settled question — and the
-      // server answers a device only so often.
+      // The server answered it, about the SAME configuration: the
+      // question this caller wanted to put has been put and answered,
+      // and the server answers a device only so often — asking again
+      // at once would spend a second check on it. What the answer led
+      // to is not this caller's to redo: an install was announced to
+      // this session (see [_announceRestartPending]), a wait is sat
+      // out and the check repeated (see [_scheduleRateLimitRetry]), and
+      // an answer that was dropped with the check is asked for again
+      // by the session's own next check, not by a second one now.
       //
       // Anything else — it asked about a different configuration, was
-      // abandoned, or never reached the server: the session still has
-      // no answer, so this call runs again. Without that its first
-      // check would wait for the periodic timer (default 4h) or an app
-      // resume.
+      // stopped before it asked, or got no answer (the request failed,
+      // or what came back was not the server's answer): the session
+      // still has none, so this call runs again. Without that its
+      // first check would wait for the periodic timer (default 4h) or
+      // an app resume.
       //
       // Same-epoch overlaps (timer + resume + manual) keep the
       // long-standing quiet-loser semantics — no retry — which several
@@ -841,12 +892,12 @@ abstract final class CodePush {
     _inFlightEpoch = entryEpoch;
     _inFlightTarget = target;
     final checkDone = _checkDone = Completer<bool>();
-    // Whether this check got the server's answer for its target and
-    // kept it: false until the offer round trip completes, and again
-    // if the check is then abandoned because the session around it
-    // changed (see [_isSuperseded]). Reported to any caller waiting on
-    // the guard.
+    // Whether the server answered this check — with anything but a
+    // failure (see [_Reply]). Reported to any caller waiting on the
+    // guard, which asks again only if it did not.
     var answered = false;
+    // True while this check is fetching the patch it was offered.
+    var fetching = false;
     try {
       print('[CP] checkAndInstall start');
       status.value = 'Checking server...';
@@ -883,38 +934,57 @@ abstract final class CodePush {
           '${deviceBaselineId != null ? '&baseline_id=$deviceBaselineId' : ''}'
           '${deviceHash != null ? '&device_hash=$deviceHash' : ''}';
 
-      final r = await _httpGet(url);
-      // A session may have started during the offer round trip. A check
-      // must not go on to download and install for a configuration the
-      // app has moved away from (#30) — but one that asks what the new
-      // session asks carries on; [_isSuperseded] draws the line.
-      // Checked at the two network chokepoints, which bound every
-      // irreversible side effect in this method.
+      // A session may have started while the request was being put
+      // together — the baseline hash alone can take seconds on a first
+      // launch. A question nobody is asking any more is not sent: the
+      // server answers a device only so often, and this request would
+      // take the turn of the check that replaces it.
       if (_isSuperseded(entryEpoch, target)) {
         status.value = 'Check superseded by a newer init';
         return false;
       }
-      answered = true;
+      final r = await _httpGet(url);
+      final reply = _replyKind(r);
+      // Recorded before anything else can end this check: a caller
+      // waiting on the guard needs to know whether the server answered,
+      // whatever becomes of the answer.
+      answered = reply != _Reply.failed;
+      // A session may have started during the offer round trip. A check
+      // must not go on to download and install for a configuration the
+      // app has moved away from (#30) — but one that asks what the new
+      // session asks carries on; [_isSuperseded] draws the line.
+      // Checked before the request (above) and at the two network
+      // chokepoints after it, which bound every irreversible side
+      // effect in this method.
+      if (_isSuperseded(entryEpoch, target)) {
+        // Dropped unread. If it was the answer to the question, the
+        // device's turn went with it.
+        if (reply == _Reply.answer) _reopen();
+        status.value = 'Check superseded by a newer init';
+        return false;
+      }
       if (r.rateLimited) {
         // Not "no update": the server declined to answer because this
-        // device checked a moment ago. Ask again once the wait it
-        // advertised has passed, rather than leave the question open
-        // until the next periodic check.
+        // device checked a moment ago. If that leaves the session
+        // without an answer, ask again once the wait it advertised has
+        // passed, rather than leave the question open until the next
+        // periodic check.
         final wait = _scheduleRateLimitRetry(target, r.retryAfter);
         status.value = wait == null
             ? 'Rate limited'
             : 'Rate limited — retrying in ${wait.inSeconds}s';
         return false;
       }
-      if (r.statusCode == 200 || r.statusCode == 204) {
-        _settleRateLimitRetry(target);
-      }
-      if (r.statusCode == 204 || r.statusCode != 200) {
+      if (r.statusCode != 200) {
+        // "Nothing for you" is an answer. Any other status is not: it
+        // settles nothing, and a retry that was waiting keeps waiting.
+        if (reply == _Reply.answer) _settle(target);
         status.value = 'No update (${r.statusCode})';
         return false;
       }
 
       final data = jsonDecode(r.body) as Map<String, dynamic>;
+      _settle(target);
 
       // Fleet-wide OTA kill switch (server-controlled). When the server
       // says OTA is off for this app, stop offering updates AND revert
@@ -1126,12 +1196,15 @@ abstract final class CodePush {
 
       status.value = 'Downloading patch...';
       print('[CP] downloading from $patchUrl');
+      // Until the patch is here and verified, the offer has come to
+      // nothing yet: a check that ends in between leaves the question
+      // open (see `finally`).
+      fetching = true;
       final dlR = await _httpGetBytes(patchUrl);
       // Second chokepoint, same rule as after the offer: a download for
       // a configuration the app has moved away from is dropped; one the
       // new session would have fetched itself is kept.
       if (_isSuperseded(entryEpoch, target)) {
-        answered = false;
         status.value = 'Check superseded by a newer init';
         return false;
       }
@@ -1164,6 +1237,7 @@ abstract final class CodePush {
       final offerHash = (serverPatchHash != null && serverPatchHash.isNotEmpty)
           ? serverPatchHash
           : downloadedHash;
+      fetching = false;
 
       status.value = 'Installing (${patchBytes.length}B)...';
       if (Platform.isIOS) {
@@ -1338,6 +1412,7 @@ abstract final class CodePush {
       status.value = 'Error: $e';
       return false;
     } finally {
+      if (fetching) _reopen();
       _checkInFlight = false;
       _checkDone = null;
       checkDone.complete(answered);
@@ -1397,10 +1472,10 @@ abstract final class CodePush {
   }
 
   /// Completes when the in-flight [checkAndInstall] releases the guard,
-  /// with whether that check got the server's answer for its target
-  /// (and was not abandoned afterwards). A live caller that lost to a
-  /// check from an earlier session uses it to decide whether to run
-  /// again (#30 starvation). [_inFlightEpoch] and [_inFlightTarget]
+  /// with whether the server answered that check — with anything but
+  /// a failure (see [_Reply]). A live caller that lost to a check from
+  /// an earlier session uses it to decide whether to run again (#30
+  /// starvation). [_inFlightEpoch] and [_inFlightTarget]
   /// record which session's check holds the guard and what it is
   /// asking; a live-vs-live loss keeps the quiet-loser semantics.
   static Completer<bool>? _checkDone;
@@ -1940,7 +2015,10 @@ abstract final class CodePush {
   /// telemetry every poll cycle.
   static final Set<String> _reportedBaselineMismatches = <String>{};
 
-  /// Test-only: clears the baseline-hash session state between tests.
+  /// Test-only: clears what a run of the app remembers from one update
+  /// check to the next — the baseline hash and the other cached lookups,
+  /// and which configuration the server last answered — so each test
+  /// starts as a fresh run.
   @visibleForTesting
   static void debugResetBaselineHashCache() {
     _cachedBaselineHash = null;
@@ -1950,6 +2028,7 @@ abstract final class CodePush {
     _cachedIsPlayInstall = null;
     _cachedDeviceHash = null;
     _cachedPatchDir = null;
+    _settledTarget = null;
   }
 
   /// Test-only wrappers for the rolled-back-patch quarantine helpers.
@@ -2987,9 +3066,14 @@ class CodePushConfig {
 /// session — including, when both use the same configuration, a check it
 /// still has in flight — and the banner appears for the patch that check
 /// installs. An `onUpdateReady:` passed in `main()` is called only for an
-/// install that completes before the overlay mounts. To own the update
-/// lifecycle instead, drive [CodePush.init] / [CodePush.checkAndInstall]
-/// directly rather than using this widget.
+/// install that completes before the overlay mounts; from then on the
+/// banner — the default one, or yours through [bannerBuilder] — is the
+/// prompt.
+///
+/// To run the update cycle without this widget, call [CodePush.init] and
+/// prompt for the restart from its `onUpdateReady`.
+/// [CodePush.checkAndInstall] adds one check on top of either; on its own
+/// it does not start the cycle.
 ///
 /// Unmounting the overlay ends the update cycle it started, and no other:
 /// one the app has started for itself since keeps running.
@@ -3513,6 +3597,38 @@ Duration? _parseRetryAfter(String? value, {required Duration max}) {
   if (!RegExp(r'^[0-9]{1,9}$').hasMatch(text)) return null;
   final wait = Duration(seconds: int.parse(text));
   return wait > max ? null : wait;
+}
+
+/// What the reply to an update check amounts to.
+enum _Reply {
+  /// The server answered the question: an offer the client can read,
+  /// or "nothing for you".
+  answer,
+
+  /// The server heard the check and turned it down: "wait", or a
+  /// refusal (429). The same check a moment later would be turned down
+  /// the same way, so it is not worth making again at once — but the
+  /// question it asked is as open as before.
+  declined,
+
+  /// No answer from the server: an error status, a body too large or
+  /// not the server's. The check is worth making again.
+  failed,
+}
+
+_Reply _replyKind(_HttpResult r) {
+  if (r.rateLimited || r.statusCode == HttpStatus.tooManyRequests) {
+    return _Reply.declined;
+  }
+  if (r.statusCode == HttpStatus.noContent) return _Reply.answer;
+  if (r.statusCode == HttpStatus.ok) {
+    try {
+      if (jsonDecode(r.body) is Map<String, dynamic>) return _Reply.answer;
+    } catch (_) {
+      // Not JSON: not the server's.
+    }
+  }
+  return _Reply.failed;
 }
 
 Future<_HttpResult> _httpGet(String url) async {
